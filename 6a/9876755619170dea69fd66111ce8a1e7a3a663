@@ -1,0 +1,32 @@
+Sources/SwiftSSF/JWT/JWKSClient.swift
+  s_80b031a34197a4::t_9f8803fcaa3091 3-4
+Tests/SwiftSSFTests/JWTProcessorTests.swift
+  s_80b031a34197a4::t_ac4f9081245ffa 67-69
+  s_80b031a34197a4::t_9f8803fcaa3091 4-5
+Sources/SwiftSSF/SSFReceiver.swift
+  s_80b031a34197a4::t_9f8803fcaa3091 4
+Tests/SwiftSSFTests/HardeningTests.swift
+  s_80b031a34197a4::t_9f8803fcaa3091 4
+Tests/SwiftSSFTests/PushDeliveryTests.swift
+  s_80b031a34197a4::t_9f8803fcaa3091 4
+Tests/SwiftSSFTests/StreamLifecycleTests.swift
+  s_80b031a34197a4::t_9f8803fcaa3091 4
+Sources/SwiftSSF/JWT/JWTProcessor.swift
+  s_80b031a34197a4::t_1880b06b045c49 2-3
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.17",
+  "base_commit_sha": "6a9876755619170dea69fd66111ce8a1e7a3a663",
+  "prompts": {},
+  "sessions": {
+    "s_80b031a34197a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "481b08f9-d378-4482-93f3-f6ca8af728c1",
+        "model": "claude-opus-5"
+      },
+      "human_author": "Sam Schmitt <sam@samschmitt.com>"
+    }
+  }
+}
