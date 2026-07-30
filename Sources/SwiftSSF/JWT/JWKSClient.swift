@@ -1,7 +1,7 @@
 import Foundation
 import AsyncHTTPClient
-import Crypto
-import _CryptoExtras
+@preconcurrency import Crypto
+@preconcurrency import _CryptoExtras
 import NIOFoundationCompat
 import Logging
 

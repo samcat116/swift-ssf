@@ -1,7 +1,7 @@
 import Foundation
 import AsyncHTTPClient
 import NIOCore
-import Crypto
+@preconcurrency import Crypto
 import Logging
 
 /// Configuration for SSF Receiver

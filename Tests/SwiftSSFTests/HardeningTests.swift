@@ -1,7 +1,7 @@
 import Testing
 @testable import SwiftSSF
 import Foundation
-import Crypto
+@preconcurrency import Crypto
 
 /// Regression coverage for the correctness, performance and safety fixes.
 /// Each test pins behaviour that was previously wrong or unbounded.

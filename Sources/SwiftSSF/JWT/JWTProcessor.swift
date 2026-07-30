@@ -1,6 +1,6 @@
 import Foundation
-import Crypto
-import _CryptoExtras
+@preconcurrency import Crypto
+@preconcurrency import _CryptoExtras
 import Logging
 
 /// A public key that can verify SET signatures

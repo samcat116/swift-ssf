@@ -1,8 +1,8 @@
 import Testing
 @testable import SwiftSSF
 import Foundation
-import Crypto
-import _CryptoExtras
+@preconcurrency import Crypto
+@preconcurrency import _CryptoExtras
 
 @Suite struct JWTProcessorTests {
     
@@ -64,7 +64,9 @@ import _CryptoExtras
         #expect(token.header.alg == "ES256")
         #expect(token.payload.iss == issuer)
         #expect(token.payload.aud == audience)
-        #expect(token.payload.jti != nil)
+        // `jti` is non-optional, so the original `XCTAssertNotNil` here was
+        // vacuous; assert the generated value is actually populated.
+        #expect(!token.payload.jti.isEmpty)
     }
     
     @Test func securityEventTokenValidation() async throws {

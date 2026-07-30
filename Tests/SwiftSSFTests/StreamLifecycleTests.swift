@@ -1,7 +1,7 @@
 import Testing
 @testable import SwiftSSF
 import Foundation
-import Crypto
+@preconcurrency import Crypto
 import NIO
 import NIOHTTP1
 import Synchronization
