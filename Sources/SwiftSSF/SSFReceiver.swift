@@ -42,6 +42,25 @@ public struct SSFReceiverConfiguration: Sendable {
     /// HTTP client configuration
     public let httpClient: HTTPClient?
 
+    /// Reject SETs whose `iat` is older than this.
+    ///
+    /// RFC 8417 SETs carry no expiry, so without a bound a captured SET stays
+    /// replayable forever. `nil` (the default) disables the check, preserving
+    /// the behaviour of transmitters that backfill old events.
+    public let maxTokenAge: Duration?
+
+    /// Tolerance applied to `iat`/`exp` comparisons, absorbing clock drift
+    /// between transmitter and receiver.
+    public let clockSkewLeeway: Duration
+
+    /// Remember this many recently seen `jti` values and reject repeats.
+    ///
+    /// `nil` (the default) disables replay detection. The cache is per-process
+    /// and bounded, so it mitigates duplicate delivery rather than providing a
+    /// durable exactly-once guarantee; a receiver that needs that should track
+    /// `jti` in its own storage.
+    public let replayDetectionCapacity: Int?
+
     /// Logging level
     public let logLevel: Logger.Level
 
@@ -54,6 +73,9 @@ public struct SSFReceiverConfiguration: Sendable {
         audienceValidation: AudienceValidation = .anyOverlap,
         allowUnverifiedTokens: Bool = false,
         httpClient: HTTPClient? = nil,
+        maxTokenAge: Duration? = nil,
+        clockSkewLeeway: Duration = .seconds(60),
+        replayDetectionCapacity: Int? = nil,
         logLevel: Logger.Level = .info
     ) {
         self.transmitterURL = transmitterURL
@@ -64,7 +86,39 @@ public struct SSFReceiverConfiguration: Sendable {
         self.audienceValidation = audienceValidation
         self.allowUnverifiedTokens = allowUnverifiedTokens
         self.httpClient = httpClient
+        self.maxTokenAge = maxTokenAge.map { Duration.validated($0, fallback: .zero) }
+        self.clockSkewLeeway = Duration.validated(clockSkewLeeway, fallback: .seconds(60))
+        self.replayDetectionCapacity = replayDetectionCapacity.map { max(0, $0) }
         self.logLevel = logLevel
+    }
+}
+
+/// Bounded set of recently seen SET identifiers, used to reject replays.
+///
+/// Insertion order is tracked so the oldest entry is evicted at capacity,
+/// keeping memory flat under sustained delivery.
+struct SeenTokenCache {
+    private var identifiers: Set<String> = []
+    private var insertionOrder: [String] = []
+    private let capacity: Int
+
+    init(capacity: Int) {
+        self.capacity = capacity
+        identifiers.reserveCapacity(capacity)
+        insertionOrder.reserveCapacity(capacity)
+    }
+
+    /// Record `jti`, returning `false` if it was already present.
+    mutating func insert(_ jti: String) -> Bool {
+        guard capacity > 0 else { return true }
+        guard identifiers.insert(jti).inserted else { return false }
+
+        insertionOrder.append(jti)
+        if insertionOrder.count > capacity {
+            let evicted = insertionOrder.removeFirst()
+            identifiers.remove(evicted)
+        }
+        return true
     }
 }
 
@@ -104,6 +158,17 @@ public actor SSFReceiver {
 
     private var cachedConfiguration: TransmitterConfiguration?
 
+    /// Discovery fetch currently in progress.
+    ///
+    /// The `await` on the network call is a suspension point, so without
+    /// sharing the task every concurrent caller misses the cache and issues
+    /// its own request — a cold-start burst of N SETs would fetch discovery
+    /// N times.
+    private var configurationFetch: Task<TransmitterConfiguration, Error>?
+
+    /// Recently seen `jti` values, when replay detection is enabled.
+    private var seenTokens: SeenTokenCache?
+
     /// Active `lifecycleEvents()` subscriptions, keyed by an incrementing id so
     /// they can be removed on termination.
     private var lifecycleContinuations: [Int: AsyncStream<StreamLifecycleEvent>.Continuation] = [:]
@@ -137,6 +202,10 @@ public actor SSFReceiver {
 
         self.jwtProcessor = JWTProcessor()
         self.jwksClient = JWKSClient(httpClient: httpClientInstance)
+
+        if let capacity = configuration.replayDetectionCapacity, capacity > 0 {
+            self.seenTokens = SeenTokenCache(capacity: capacity)
+        }
 
         var logger = Logger(label: "SwiftSSF.Receiver")
         logger.logLevel = configuration.logLevel
@@ -293,7 +362,7 @@ public actor SSFReceiver {
     public func verifyStreamAndAwaitEvent(
         id: String,
         state: String? = nil,
-        timeout: TimeInterval = 30
+        timeout: Duration = .seconds(30)
     ) async throws -> VerificationEvent {
         let correlationState = state ?? UUID().uuidString
 
@@ -319,7 +388,7 @@ public actor SSFReceiver {
                 return nil
             }
             group.addTask {
-                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                try? await Task.sleep(for: max(.zero, timeout))
                 return nil
             }
 
@@ -410,7 +479,7 @@ public actor SSFReceiver {
         endpoint: URL,
         maxEvents: Int = 100,
         returnImmediately: Bool = true,
-        timeout: TimeAmount = SSFHTTPClient.defaultTimeout,
+        timeout: Duration = SSFHTTPClient.defaultTimeout,
         handler: SSFEventHandler
     ) async throws -> PollResult {
         logger.debug("Polling events from \(endpoint)")
@@ -424,15 +493,19 @@ public actor SSFReceiver {
         var errs: [String: SETErrorStatus] = [:]
 
         for (jti, setToken) in response.sets {
+            // Retained across the catch so a handler failure — as opposed to a
+            // parse failure — can tell the handler *which* SET went wrong.
+            var parsed: SecurityEventToken?
             do {
                 let securityEventToken = try await parseAndValidateToken(setToken)
+                parsed = securityEventToken
                 broadcastLifecycleEvents(from: securityEventToken, pollEndpoint: endpoint)
                 try await handler.handleEvent(securityEventToken)
                 acks.append(jti)
             } catch {
                 logger.error("Failed to process event \(jti): \(error)")
                 let ssfError = error as? SSFError ?? SSFError.unknown(error)
-                await handler.handleError(ssfError, token: nil)
+                await handler.handleError(ssfError, token: parsed)
                 errs[jti] = SETErrorStatus(reporting: ssfError)
             }
         }
@@ -468,7 +541,7 @@ public actor SSFReceiver {
         stream: StreamConfiguration,
         maxEvents: Int = 100,
         returnImmediately: Bool = true,
-        timeout: TimeAmount = SSFHTTPClient.defaultTimeout,
+        timeout: Duration = SSFHTTPClient.defaultTimeout,
         handler: SSFEventHandler
     ) async throws -> PollResult {
         guard let delivery = stream.delivery, delivery.method == .poll,
@@ -496,15 +569,17 @@ public actor SSFReceiver {
         _ token: String,
         handler: SSFEventHandler
     ) async throws -> SecurityEventToken {
+        var parsed: SecurityEventToken?
         do {
             let securityEventToken = try await parseAndValidateToken(token)
+            parsed = securityEventToken
             broadcastLifecycleEvents(from: securityEventToken, pollEndpoint: nil)
             try await handler.handleEvent(securityEventToken)
             return securityEventToken
         } catch {
             logger.error("Failed to process security event token: \(error)")
             let ssfError = error as? SSFError ?? SSFError.unknown(error)
-            await handler.handleError(ssfError, token: nil)
+            await handler.handleError(ssfError, token: parsed)
             throw ssfError
         }
     }
@@ -517,11 +592,28 @@ public actor SSFReceiver {
             return cached
         }
 
+        // Join an in-flight discovery request rather than starting another.
+        if let existing = configurationFetch {
+            return try await existing.value
+        }
+
         logger.info("Fetching transmitter configuration")
-        let config = try await httpClient.getConfiguration()
-        validateAuthorizationScheme(against: config)
-        cachedConfiguration = config
-        return config
+        let client = httpClient
+        let task = Task { try await client.getConfiguration() }
+        // Published before the first suspension point, so concurrent callers
+        // arriving during the fetch observe it.
+        configurationFetch = task
+
+        do {
+            let config = try await task.value
+            configurationFetch = nil
+            validateAuthorizationScheme(against: config)
+            cachedConfiguration = config
+            return config
+        } catch {
+            configurationFetch = nil
+            throw error
+        }
     }
 
     /// Warn (but don't fail) when the configured token provider declares a
@@ -565,13 +657,25 @@ public actor SSFReceiver {
     private func parseAndValidateToken(_ token: String) async throws -> SecurityEventToken {
         let key = try await validationKey(for: token)
 
-        return try await jwtProcessor.parseSecurityEventToken(
+        let parsed = try jwtProcessor.parseSecurityEventToken(
             token,
             expectedIssuer: configuration.expectedIssuer,
             expectedAudience: configuration.expectedAudience,
             audienceValidation: configuration.audienceValidation,
+            maxAge: configuration.maxTokenAge,
+            clockSkewLeeway: configuration.clockSkewLeeway,
             key: key
         )
+
+        // Replay check runs only after the signature is verified, so an
+        // unauthenticated token can never evict real entries from the cache.
+        if seenTokens != nil {
+            guard seenTokens!.insert(parsed.payload.jti) else {
+                throw SSFError.duplicateToken(jti: parsed.payload.jti)
+            }
+        }
+
+        return parsed
     }
 
     /// Resolve the verification key for a SET. Fails closed: unless the
@@ -583,19 +687,26 @@ public actor SSFReceiver {
             return nil
         }
 
-        let (header, _) = try await jwtProcessor.parseJWT(token)
+        // Only the header is needed here; decoding the payload as well would
+        // parse it once more for nothing.
+        let header = try jwtProcessor.header(of: token)
         let config = try await getTransmitterConfiguration()
 
         guard let jwksURI = config.jwks_uri else {
             throw SSFError.missingConfiguration("Transmitter metadata has no jwks_uri; cannot verify SETs")
         }
 
-        return try await jwksClient.verificationKey(forKeyID: header.kid, jwksURI: jwksURI)
+        return try await jwksClient.verificationKey(
+            forKeyID: header.kid,
+            algorithm: header.alg,
+            jwksURI: jwksURI
+        )
     }
 
     /// Clear cached data
     public func clearCache() async {
         cachedConfiguration = nil
+        configurationFetch = nil
         await jwksClient.clearCache()
         logger.debug("Cleared all caches")
     }

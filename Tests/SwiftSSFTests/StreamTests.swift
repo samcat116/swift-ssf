@@ -1,12 +1,12 @@
-import XCTest
+import Testing
 @testable import SwiftSSF
 import Foundation
 
-final class StreamTests: XCTestCase {
+@Suite struct StreamTests {
 
     // MARK: - Stream Configuration (SSF 1.0 §8.1.1)
 
-    func testStreamConfigurationDecodingSpecExample() throws {
+    @Test func streamConfigurationDecodingSpecExample() throws {
         // Mirrors the shape of the spec's stream configuration example
         let json = """
         {
@@ -33,17 +33,17 @@ final class StreamTests: XCTestCase {
 
         let stream = try JSONDecoder().decode(StreamConfiguration.self, from: Data(json.utf8))
 
-        XCTAssertEqual(stream.stream_id, "f67e39a0a4d34d56b3aa1bc4cff0069f")
-        XCTAssertEqual(stream.iss, URL(string: "https://tr.example.com"))
-        XCTAssertEqual(stream.aud, ["https://rp.example.com"])
-        XCTAssertEqual(stream.events_delivered?.count, 1)
-        XCTAssertEqual(stream.delivery?.method, .poll)
-        XCTAssertEqual(stream.delivery?.endpoint_url, URL(string: "https://tr.example.com/poll/f67e39a0"))
-        XCTAssertEqual(stream.min_verification_interval, 60)
-        XCTAssertEqual(stream.inactivity_timeout, 86400)
+        #expect(stream.stream_id == "f67e39a0a4d34d56b3aa1bc4cff0069f")
+        #expect(stream.iss == URL(string: "https://tr.example.com"))
+        #expect(stream.aud == ["https://rp.example.com"])
+        #expect(stream.events_delivered?.count == 1)
+        #expect(stream.delivery?.method == .poll)
+        #expect(stream.delivery?.endpoint_url == URL(string: "https://tr.example.com/poll/f67e39a0"))
+        #expect(stream.min_verification_interval == 60)
+        #expect(stream.inactivity_timeout == 86400)
     }
 
-    func testStreamConfigurationDecodesStringAudience() throws {
+    @Test func streamConfigurationDecodesStringAudience() throws {
         // The spec allows "aud" to be a single string
         let json = """
         {
@@ -54,45 +54,42 @@ final class StreamTests: XCTestCase {
         """
 
         let stream = try JSONDecoder().decode(StreamConfiguration.self, from: Data(json.utf8))
-        XCTAssertEqual(stream.aud, ["https://rp.example.com"])
+        #expect(stream.aud == ["https://rp.example.com"])
     }
 
-    func testDeliveryMethodSerialization() throws {
-        XCTAssertEqual(DeliveryMethod.push.rawValue, "urn:ietf:rfc:8935")
-        XCTAssertEqual(DeliveryMethod.poll.rawValue, "urn:ietf:rfc:8936")
+    @Test func deliveryMethodSerialization() throws {
+        #expect(DeliveryMethod.push.rawValue == "urn:ietf:rfc:8935")
+        #expect(DeliveryMethod.poll.rawValue == "urn:ietf:rfc:8936")
 
         let encoder = JSONEncoder()
         let decoder = JSONDecoder()
 
         for method in DeliveryMethod.allCases {
             let decoded = try decoder.decode(DeliveryMethod.self, from: try encoder.encode(method))
-            XCTAssertEqual(decoded, method)
+            #expect(decoded == method)
         }
     }
 
     // MARK: - Stream Status (SSF 1.0 §8.1.2)
 
-    func testStreamStatusValues() throws {
+    @Test func streamStatusValues() throws {
         // The spec defines exactly these three states (no "configuring")
-        XCTAssertEqual(
-            Set(StreamStatus.allCases.map(\.rawValue)),
-            Set(["enabled", "paused", "disabled"])
-        )
+        #expect(Set(StreamStatus.allCases.map(\.rawValue)) == Set(["enabled", "paused", "disabled"]))
     }
 
-    func testStreamStatusResponseCoding() throws {
+    @Test func streamStatusResponseCoding() throws {
         let json = """
         {"stream_id": "s1", "status": "paused", "reason": "Investigating anomalous activity"}
         """
         let status = try JSONDecoder().decode(StreamStatusResponse.self, from: Data(json.utf8))
-        XCTAssertEqual(status.stream_id, "s1")
-        XCTAssertEqual(status.status, .paused)
-        XCTAssertEqual(status.reason, "Investigating anomalous activity")
+        #expect(status.stream_id == "s1")
+        #expect(status.status == .paused)
+        #expect(status.reason == "Investigating anomalous activity")
     }
 
     // MARK: - Requests
 
-    func testCreateStreamRequestOmitsTransmitterSuppliedFields() throws {
+    @Test func createStreamRequestOmitsTransmitterSuppliedFields() throws {
         // Receivers only send events_requested, delivery, and description;
         // aud/iss/stream_id are transmitter-supplied
         let request = CreateStreamRequest(
@@ -102,50 +99,50 @@ final class StreamTests: XCTestCase {
         )
 
         let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(request)) as? [String: Any]
-        XCTAssertNil(encoded?["aud"])
-        XCTAssertNil(encoded?["stream_id"])
-        XCTAssertNotNil(encoded?["events_requested"])
+        #expect(encoded?["aud"] == nil)
+        #expect(encoded?["stream_id"] == nil)
+        #expect(encoded?["events_requested"] != nil)
 
         // Poll delivery requests must not invent an endpoint_url; the
         // transmitter supplies it in the response
         let delivery = encoded?["delivery"] as? [String: Any]
-        XCTAssertEqual(delivery?["method"] as? String, "urn:ietf:rfc:8936")
-        XCTAssertNil(delivery?["endpoint_url"])
+        #expect(delivery?["method"] as? String == "urn:ietf:rfc:8936")
+        #expect(delivery?["endpoint_url"] == nil)
     }
 
-    func testUpdateStreamRequestCarriesStreamID() throws {
+    @Test func updateStreamRequestCarriesStreamID() throws {
         let request = UpdateStreamRequest(
             stream_id: "s1",
             events_requested: ["https://schemas.openid.net/secevent/caep/event-type/credential-change"]
         )
 
         let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(request)) as? [String: Any]
-        XCTAssertEqual(encoded?["stream_id"] as? String, "s1")
+        #expect(encoded?["stream_id"] as? String == "s1")
     }
 
-    func testSubjectRequestsCarryStreamIDAndVerified() throws {
+    @Test func subjectRequestsCarryStreamIDAndVerified() throws {
         let subject = SubjectIdentifier.email("user@example.com")
 
         let add = AddSubjectRequest(stream_id: "s1", subject: subject, verified: true)
         let addEncoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(add)) as? [String: Any]
-        XCTAssertEqual(addEncoded?["stream_id"] as? String, "s1")
-        XCTAssertEqual(addEncoded?["verified"] as? Bool, true)
+        #expect(addEncoded?["stream_id"] as? String == "s1")
+        #expect(addEncoded?["verified"] as? Bool == true)
 
         let remove = RemoveSubjectRequest(stream_id: "s1", subject: subject)
         let removeEncoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(remove)) as? [String: Any]
-        XCTAssertEqual(removeEncoded?["stream_id"] as? String, "s1")
+        #expect(removeEncoded?["stream_id"] as? String == "s1")
     }
 
-    func testVerificationRequestCoding() throws {
+    @Test func verificationRequestCoding() throws {
         let request = VerificationRequest(stream_id: "s1", state: "correlate-me")
         let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(request)) as? [String: Any]
-        XCTAssertEqual(encoded?["stream_id"] as? String, "s1")
-        XCTAssertEqual(encoded?["state"] as? String, "correlate-me")
+        #expect(encoded?["stream_id"] as? String == "s1")
+        #expect(encoded?["state"] as? String == "correlate-me")
     }
 
     // MARK: - Poll wire format (RFC 8936)
 
-    func testPollResponseDecoding() throws {
+    @Test func pollResponseDecoding() throws {
         // "sets" is an object keyed by jti; the flag is camelCase moreAvailable
         let json = """
         {
@@ -158,12 +155,12 @@ final class StreamTests: XCTestCase {
         """
 
         let response = try JSONDecoder().decode(PollResponse.self, from: Data(json.utf8))
-        XCTAssertEqual(response.sets.count, 2)
-        XCTAssertNotNil(response.sets["jti-1"])
-        XCTAssertEqual(response.moreAvailable, true)
+        #expect(response.sets.count == 2)
+        #expect(response.sets["jti-1"] != nil)
+        #expect(response.moreAvailable == true)
     }
 
-    func testPollRequestEncoding() throws {
+    @Test func pollRequestEncoding() throws {
         let request = PollRequest(
             maxEvents: 10,
             returnImmediately: true,
@@ -172,29 +169,29 @@ final class StreamTests: XCTestCase {
         )
 
         let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(request)) as? [String: Any]
-        XCTAssertEqual(encoded?["maxEvents"] as? Int, 10)
-        XCTAssertEqual(encoded?["returnImmediately"] as? Bool, true)
-        XCTAssertEqual(encoded?["ack"] as? [String], ["jti-1"])
+        #expect(encoded?["maxEvents"] as? Int == 10)
+        #expect(encoded?["returnImmediately"] as? Bool == true)
+        #expect(encoded?["ack"] as? [String] == ["jti-1"])
 
         let errs = encoded?["setErrs"] as? [String: Any]
         let err = errs?["jti-2"] as? [String: Any]
-        XCTAssertEqual(err?["err"] as? String, "invalid_key")
+        #expect(err?["err"] as? String == "invalid_key")
     }
 
     // MARK: - Discovery (SSF 1.0 §7.1.1)
 
-    func testWellKnownURLForRootIssuer() throws {
+    @Test func wellKnownURLForRootIssuer() throws {
         let url = try SSFHTTPClient.wellKnownConfigurationURL(for: URL(string: "https://tr.example.com")!)
-        XCTAssertEqual(url.absoluteString, "https://tr.example.com/.well-known/ssf-configuration")
+        #expect(url.absoluteString == "https://tr.example.com/.well-known/ssf-configuration")
     }
 
-    func testWellKnownURLInsertsBetweenHostAndPath() throws {
+    @Test func wellKnownURLInsertsBetweenHostAndPath() throws {
         // Per spec, the well-known path goes between host and path components
         let url = try SSFHTTPClient.wellKnownConfigurationURL(for: URL(string: "https://tr.example.com/tenant/a")!)
-        XCTAssertEqual(url.absoluteString, "https://tr.example.com/.well-known/ssf-configuration/tenant/a")
+        #expect(url.absoluteString == "https://tr.example.com/.well-known/ssf-configuration/tenant/a")
     }
 
-    func testTransmitterConfigurationDecoding() throws {
+    @Test func transmitterConfigurationDecoding() throws {
         let json = """
         {
             "issuer": "https://tr.example.com",
@@ -213,9 +210,9 @@ final class StreamTests: XCTestCase {
         """
 
         let config = try JSONDecoder().decode(TransmitterConfiguration.self, from: Data(json.utf8))
-        XCTAssertEqual(config.spec_version, "1_0")
-        XCTAssertEqual(config.default_subjects, "ALL")
-        XCTAssertEqual(config.critical_subject_members, ["user"])
-        XCTAssertEqual(config.authorization_schemes?.first?.spec_urn, "urn:ietf:rfc:6749")
+        #expect(config.spec_version == "1_0")
+        #expect(config.default_subjects == "ALL")
+        #expect(config.critical_subject_members == ["user"])
+        #expect(config.authorization_schemes?.first?.spec_urn == "urn:ietf:rfc:6749")
     }
 }

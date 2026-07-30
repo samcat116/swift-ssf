@@ -1,22 +1,23 @@
-import XCTest
+import Testing
+import Foundation
 @testable import SwiftSSF
 
-final class SwiftSSFTests: XCTestCase {
+@Suite struct SwiftSSFTests {
     
-    func testFrameworkConstants() throws {
-        XCTAssertEqual(swiftSSFVersion, "1.0.0")
-        XCTAssertEqual(supportedSSFVersion, "1_0")
+    @Test func frameworkConstants() throws {
+        #expect(swiftSSFVersion == "1.0.0")
+        #expect(supportedSSFVersion == "1_0")
 
         // Event type URIs include the /event-type/ path segment
-        XCTAssertTrue(supportedEventTypes.contains("https://schemas.openid.net/secevent/caep/event-type/session-revoked"))
-        XCTAssertTrue(supportedEventTypes.contains("https://schemas.openid.net/secevent/risc/event-type/account-disabled"))
-        XCTAssertTrue(supportedEventTypes.contains("https://schemas.openid.net/secevent/ssf/event-type/verification"))
+        #expect(supportedEventTypes.contains("https://schemas.openid.net/secevent/caep/event-type/session-revoked"))
+        #expect(supportedEventTypes.contains("https://schemas.openid.net/secevent/risc/event-type/account-disabled"))
+        #expect(supportedEventTypes.contains("https://schemas.openid.net/secevent/ssf/event-type/verification"))
 
-        XCTAssertTrue(supportedDeliveryMethods.contains("urn:ietf:rfc:8935"))
-        XCTAssertTrue(supportedDeliveryMethods.contains("urn:ietf:rfc:8936"))
+        #expect(supportedDeliveryMethods.contains("urn:ietf:rfc:8935"))
+        #expect(supportedDeliveryMethods.contains("urn:ietf:rfc:8936"))
     }
     
-    func testSSFReceiverConfiguration() throws {
+    @Test func sSFReceiverConfiguration() throws {
         let transmitterURL = URL(string: "https://transmitter.example.com")!
         
         let config = SSFReceiverConfiguration(
@@ -26,14 +27,14 @@ final class SwiftSSFTests: XCTestCase {
             allowUnverifiedTokens: false
         )
         
-        XCTAssertEqual(config.transmitterURL, transmitterURL)
-        XCTAssertEqual(config.authToken, "test-token")
-        XCTAssertEqual(config.expectedAudience, ["test-receiver"])
-        XCTAssertEqual(config.expectedIssuer, transmitterURL)
-        XCTAssertFalse(config.allowUnverifiedTokens)
+        #expect(config.transmitterURL == transmitterURL)
+        #expect(config.authToken == "test-token")
+        #expect(config.expectedAudience == ["test-receiver"])
+        #expect(config.expectedIssuer == transmitterURL)
+        #expect(!(config.allowUnverifiedTokens))
     }
     
-    func testSSFReceiverConfigurationWithTokenProvider() throws {
+    @Test func sSFReceiverConfigurationWithTokenProvider() throws {
         let transmitterURL = URL(string: "https://transmitter.example.com")!
         let provider = StaticTokenProvider(token: "oauth-token", schemeURN: "urn:ietf:rfc:6749")
 
@@ -42,26 +43,26 @@ final class SwiftSSFTests: XCTestCase {
             tokenProvider: provider
         )
 
-        XCTAssertNil(config.authToken)
-        XCTAssertNotNil(config.tokenProvider)
-        XCTAssertEqual(config.tokenProvider?.schemeURN, "urn:ietf:rfc:6749")
+        #expect(config.authToken == nil)
+        #expect(config.tokenProvider != nil)
+        #expect(config.tokenProvider?.schemeURN == "urn:ietf:rfc:6749")
     }
 
-    func testStaticTokenProvider() async throws {
+    @Test func staticTokenProvider() async throws {
         let provider = StaticTokenProvider(token: "static-token")
         let token = try await provider.accessToken()
-        XCTAssertEqual(token, "static-token")
-        XCTAssertNil(provider.schemeURN)
+        #expect(token == "static-token")
+        #expect(provider.schemeURN == nil)
     }
 
-    func testStaticTokenProviderWithScheme() async throws {
+    @Test func staticTokenProviderWithScheme() async throws {
         let provider = StaticTokenProvider(token: "static-token", schemeURN: "urn:ietf:rfc:6749")
         let token = try await provider.accessToken()
-        XCTAssertEqual(token, "static-token")
-        XCTAssertEqual(provider.schemeURN, "urn:ietf:rfc:6749")
+        #expect(token == "static-token")
+        #expect(provider.schemeURN == "urn:ietf:rfc:6749")
     }
 
-    func testCustomTokenProvider() async throws {
+    @Test func customTokenProvider() async throws {
         struct CountingProvider: SSFTokenProvider {
             let counter: Counter
             var schemeURN: String? { "urn:ietf:rfc:6749" }
@@ -78,37 +79,37 @@ final class SwiftSSFTests: XCTestCase {
         let provider = CountingProvider(counter: Counter())
         let first = try await provider.accessToken()
         let second = try await provider.accessToken()
-        XCTAssertEqual(first, "token-1")
-        XCTAssertEqual(second, "token-2")
-        XCTAssertEqual(provider.schemeURN, "urn:ietf:rfc:6749")
+        #expect(first == "token-1")
+        #expect(second == "token-2")
+        #expect(provider.schemeURN == "urn:ietf:rfc:6749")
     }
 
-    func testSSFErrorTypes() throws {
+    @Test func sSFErrorTypes() throws {
         let networkError = SSFError.networkError(URLError(.notConnectedToInternet))
         let httpError = SSFError.httpError(statusCode: 404, message: "Not Found")
         let authError = SSFError.authenticationFailed("Invalid token")
         
-        XCTAssertNotNil(networkError.errorDescription)
-        XCTAssertNotNil(httpError.errorDescription)
-        XCTAssertNotNil(authError.errorDescription)
+        #expect(networkError.errorDescription != nil)
+        #expect(httpError.errorDescription != nil)
+        #expect(authError.errorDescription != nil)
         
-        XCTAssertTrue(httpError.errorDescription!.contains("404"))
-        XCTAssertTrue(authError.errorDescription!.contains("Invalid token"))
+        #expect(httpError.errorDescription!.contains("404"))
+        #expect(authError.errorDescription!.contains("Invalid token"))
     }
     
-    func testSSFErrorCodes() throws {
+    @Test func sSFErrorCodes() throws {
         let errorCodes = SSFErrorCode.allCases
         
-        XCTAssertTrue(errorCodes.contains(.invalidRequest))
-        XCTAssertTrue(errorCodes.contains(.unauthorized))
-        XCTAssertTrue(errorCodes.contains(.streamNotFound))
-        XCTAssertTrue(errorCodes.contains(.verificationFailed))
+        #expect(errorCodes.contains(.invalidRequest))
+        #expect(errorCodes.contains(.unauthorized))
+        #expect(errorCodes.contains(.streamNotFound))
+        #expect(errorCodes.contains(.verificationFailed))
         
-        XCTAssertEqual(SSFErrorCode.invalidRequest.rawValue, "invalid_request")
-        XCTAssertEqual(SSFErrorCode.streamNotFound.rawValue, "stream_not_found")
+        #expect(SSFErrorCode.invalidRequest.rawValue == "invalid_request")
+        #expect(SSFErrorCode.streamNotFound.rawValue == "stream_not_found")
     }
     
-    func testLogginEventHandler() async throws {
+    @Test func logginEventHandler() async throws {
         let handler = LoggingEventHandler()
         
         // Create a test security event token

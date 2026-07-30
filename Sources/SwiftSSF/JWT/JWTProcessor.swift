@@ -25,45 +25,105 @@ public enum AudienceValidation: Sendable {
     case strict
 }
 
-/// JWT processor for parsing and validating Security Event Tokens
-public actor JWTProcessor {
+/// Parses and validates Security Event Tokens.
+///
+/// This type holds no mutable state, so it is a `Sendable` value rather than an
+/// actor: signature verification is CPU-bound, and isolating it to an actor
+/// would serialize every concurrent SET behind a single executor.
+public struct JWTProcessor: Sendable {
     private let logger = Logger(label: "SwiftSSF.JWTProcessor")
     private let jsonDecoder: JSONDecoder
     private let jsonEncoder: JSONEncoder
 
     public init() {
-        self.jsonDecoder = JSONDecoder()
-        self.jsonEncoder = JSONEncoder()
-
-        // Configure date decoding strategy
-        jsonDecoder.dateDecodingStrategy = .secondsSince1970
-        jsonEncoder.dateEncodingStrategy = .secondsSince1970
+        let decoder = JSONDecoder()
+        let encoder = JSONEncoder()
+        decoder.dateDecodingStrategy = .secondsSince1970
+        encoder.dateEncodingStrategy = .secondsSince1970
+        self.jsonDecoder = decoder
+        self.jsonEncoder = encoder
     }
 
-    /// Parse a JWT string into its components without validation
-    public func parseJWT(_ token: String) throws -> (header: JWTHeader, payload: [String: Any]) {
-        let parts = token.split(separator: ".").map(String.init)
-        guard parts.count == 3 else {
+    // MARK: - Splitting
+
+    /// The three base64url segments of a JWT, decoded once.
+    private struct Segments {
+        /// `header.payload`, the exact bytes the signature covers.
+        let signingInput: Data
+        let headerData: Data
+        let payloadData: Data
+        let signature: Data
+    }
+
+    private func segments(of token: String) throws -> Segments {
+        // Locate the two separators directly instead of splitting into an
+        // array of Strings; `split` allocates a String per segment and this
+        // runs on every inbound SET.
+        let utf8 = token.utf8
+        guard let firstDot = utf8.firstIndex(of: UInt8(ascii: ".")) else {
+            throw SSFError.invalidJWT("JWT must have exactly 3 parts separated by dots")
+        }
+        let afterFirst = utf8.index(after: firstDot)
+        guard let secondDot = utf8[afterFirst...].firstIndex(of: UInt8(ascii: ".")) else {
+            throw SSFError.invalidJWT("JWT must have exactly 3 parts separated by dots")
+        }
+        let afterSecond = utf8.index(after: secondDot)
+        guard !utf8[afterSecond...].contains(UInt8(ascii: ".")) else {
             throw SSFError.invalidJWT("JWT must have exactly 3 parts separated by dots")
         }
 
-        // Decode header
-        guard let headerData = Data(base64URLEncoded: parts[0]) else {
+        guard let headerData = Data(base64URLEncoded: utf8[..<firstDot]) else {
             throw SSFError.invalidJWT("Invalid base64url encoding in header")
         }
-
-        let header = try jsonDecoder.decode(JWTHeader.self, from: headerData)
-
-        // Decode payload as generic JSON
-        guard let payloadData = Data(base64URLEncoded: parts[1]) else {
+        guard let payloadData = Data(base64URLEncoded: utf8[afterFirst..<secondDot]) else {
             throw SSFError.invalidJWT("Invalid base64url encoding in payload")
         }
-
-        guard let payload = try JSONSerialization.jsonObject(with: payloadData) as? [String: Any] else {
-            throw SSFError.invalidJWT("Payload is not a valid JSON object")
+        guard let signature = Data(base64URLEncoded: utf8[afterSecond...]) else {
+            throw SSFError.invalidJWT("Invalid signature encoding")
         }
 
+        return Segments(
+            signingInput: Data(utf8[..<secondDot]),
+            headerData: headerData,
+            payloadData: payloadData,
+            signature: signature
+        )
+    }
+
+    // MARK: - Public parsing
+
+    /// Read a JWT's header without decoding or validating its payload.
+    ///
+    /// Cheaper than ``parseJWT(_:)`` when only routing information such as
+    /// `kid` is needed, which is the common case when resolving a
+    /// verification key.
+    public func header(of token: String) throws -> JWTHeader {
+        try decodeHeader(from: try segments(of: token).headerData)
+    }
+
+    /// Parse a JWT string into its components without validation.
+    public func parseJWT(_ token: String) throws -> (header: JWTHeader, payload: JSONValue) {
+        let parts = try segments(of: token)
+        let header = try decodeHeader(from: parts.headerData)
+
+        let payload: JSONValue
+        do {
+            payload = try jsonDecoder.decode(JSONValue.self, from: parts.payloadData)
+        } catch {
+            throw SSFError.invalidJWT("Payload is not valid JSON")
+        }
+        guard case .object = payload else {
+            throw SSFError.invalidJWT("Payload is not a valid JSON object")
+        }
         return (header: header, payload: payload)
+    }
+
+    private func decodeHeader(from data: Data) throws -> JWTHeader {
+        do {
+            return try jsonDecoder.decode(JWTHeader.self, from: data)
+        } catch {
+            throw SSFError.invalidJWT("Header is not a valid JWT header")
+        }
     }
 
     /// Parse and validate a Security Event Token.
@@ -71,48 +131,68 @@ public actor JWTProcessor {
     /// Passing `key: nil` explicitly disables signature verification and MUST
     /// only be done for tokens whose authenticity is established elsewhere
     /// (e.g. in tests). There is no default value on purpose.
+    ///
+    /// - Parameters:
+    ///   - maxAge: when set, reject tokens whose `iat` is older than this.
+    ///     RFC 8417 SETs carry no `exp`, so this is the only bound on how
+    ///     stale a replayed token may be.
+    ///   - clockSkewLeeway: tolerance applied to `iat`/`exp` comparisons, to
+    ///     absorb clock drift between transmitter and receiver.
     public func parseSecurityEventToken(
         _ token: String,
         expectedIssuer: URL? = nil,
         expectedAudience: [String]? = nil,
         audienceValidation: AudienceValidation = .anyOverlap,
+        maxAge: Duration? = nil,
+        clockSkewLeeway: Duration = .seconds(60),
         key: JWTVerificationKey?
     ) throws -> SecurityEventToken {
-        let (header, payloadDict) = try parseJWT(token)
+        let parts = try segments(of: token)
+        let header = try decodeHeader(from: parts.headerData)
 
         // RFC 8417 §2.3: reject tokens that don't identify themselves as SETs,
         // so ordinary access/ID tokens can't be replayed into the event pipeline.
         try validateTokenType(header)
 
-        if let key = key {
-            try verifySignature(token: token, header: header, key: key)
+        if let key {
+            try verifySignature(parts: parts, header: header, key: key)
         } else {
             logger.warning("Signature verification explicitly disabled for this SET")
         }
 
-        // Parse payload as SecurityEventPayload
-        let payloadData = try JSONSerialization.data(withJSONObject: payloadDict)
-        let payload = try jsonDecoder.decode(SecurityEventPayload.self, from: payloadData)
+        // Decode the payload straight from its bytes. Decoding it into a
+        // generic JSON tree and re-serializing it first would parse the same
+        // payload three times for no benefit.
+        let payload: SecurityEventPayload
+        do {
+            payload = try jsonDecoder.decode(SecurityEventPayload.self, from: parts.payloadData)
+        } catch let error as DecodingError {
+            throw SSFError.jsonParsingError(error)
+        }
 
-        // Validate issuer if expected
-        if let expectedIssuer = expectedIssuer {
+        if let expectedIssuer {
             guard Self.issuerMatches(payload.iss, expected: expectedIssuer) else {
                 throw SSFError.invalidIssuer(expected: expectedIssuer.absoluteString, actual: payload.iss.absoluteString)
             }
         }
 
-        // Validate audience if expected
-        if let expectedAudience = expectedAudience {
+        if let expectedAudience {
             try Self.validateAudience(payload.aud, expected: expectedAudience, mode: audienceValidation)
         }
 
+        let now = Date().timeIntervalSince1970
+        let leeway = max(.zero, clockSkewLeeway).totalSeconds
+
         // RFC 8417 discourages "exp" in SETs, but if a transmitter includes it,
         // honor it rather than accept a token it considers expired.
-        if let expDict = payloadDict["exp"] as? NSNumber {
-            let exp = expDict.int64Value
-            let now = Int64(Date().timeIntervalSince1970)
-            if exp < now {
-                throw SSFError.tokenExpired
+        if let exp = payload.exp, Double(exp) < now - leeway {
+            throw SSFError.tokenExpired
+        }
+
+        if let maxAge {
+            let age = now - Double(payload.iat)
+            if age > maxAge.totalSeconds + leeway {
+                throw SSFError.tokenTooOld(age: .clampedSeconds(age), maxAge: maxAge)
             }
         }
 
@@ -135,10 +215,10 @@ public actor JWTProcessor {
 
     /// Compare a SET's issuer against the expected issuer.
     ///
-    /// OIDC-style issuer matching is a verbatim string comparison, but the
-    /// original code compared `URL` values, so `https://tr.example.com` and
+    /// OIDC-style issuer matching is a verbatim string comparison, but
+    /// comparing `URL` values alone means `https://tr.example.com` and
     /// `https://tr.example.com/` — and case differences in scheme/host —
-    /// failed even though they identify the same issuer. Try the exact
+    /// fail even though they identify the same issuer. Try the exact
     /// comparison first, then fall back to a normalized comparison
     /// (lowercase scheme/host, default port stripped, trailing slash removed).
     static func issuerMatches(_ actual: URL, expected: URL) -> Bool {
@@ -208,27 +288,14 @@ public actor JWTProcessor {
     }
 
     /// Verify the JWS signature over the token
-    private func verifySignature(token: String, header: JWTHeader, key: JWTVerificationKey) throws {
-        let parts = token.split(separator: ".").map(String.init)
-        guard parts.count == 3 else {
-            throw SSFError.invalidJWT("Invalid JWT format")
-        }
-
-        // Create signing input (header.payload)
-        let signingInput = Data("\(parts[0]).\(parts[1])".utf8)
-
-        // Decode signature
-        guard let signatureData = Data(base64URLEncoded: parts[2]) else {
-            throw SSFError.invalidJWT("Invalid signature encoding")
-        }
-
+    private func verifySignature(parts: Segments, header: JWTHeader, key: JWTVerificationKey) throws {
         switch key {
         case .es256(let publicKey):
             guard header.alg == "ES256" else {
                 throw SSFError.unsupportedAlgorithm(header.alg)
             }
-            let signature = try P256.Signing.ECDSASignature(rawRepresentation: signatureData)
-            guard publicKey.isValidSignature(signature, for: signingInput) else {
+            let signature = try P256.Signing.ECDSASignature(rawRepresentation: parts.signature)
+            guard publicKey.isValidSignature(signature, for: parts.signingInput) else {
                 throw SSFError.signatureVerificationFailed
             }
 
@@ -236,10 +303,10 @@ public actor JWTProcessor {
             guard header.alg == "RS256" else {
                 throw SSFError.unsupportedAlgorithm(header.alg)
             }
-            let signature = _RSA.Signing.RSASignature(rawRepresentation: signatureData)
+            let signature = _RSA.Signing.RSASignature(rawRepresentation: parts.signature)
             guard publicKey.isValidSignature(
                 signature,
-                for: SHA256.hash(data: signingInput),
+                for: SHA256.hash(data: parts.signingInput),
                 padding: .insecurePKCS1v1_5
             ) else {
                 throw SSFError.signatureVerificationFailed
@@ -251,7 +318,7 @@ public actor JWTProcessor {
     public func createSecurityEventToken(
         issuer: URL,
         audience: [String],
-        events: [String: [String: AnyCodable]],
+        events: [String: [String: JSONValue]],
         subject: SubjectIdentifier? = nil,
         privateKey: P256.Signing.PrivateKey
     ) throws -> SecurityEventToken {
@@ -278,49 +345,85 @@ public actor JWTProcessor {
         payload: SecurityEventPayload,
         privateKey: P256.Signing.PrivateKey
     ) throws -> String {
-        // Encode header
-        let headerData = try jsonEncoder.encode(header)
-        let headerB64 = headerData.base64URLEncodedString()
+        let headerB64 = try jsonEncoder.encode(header).base64URLEncodedString()
+        let payloadB64 = try jsonEncoder.encode(payload).base64URLEncodedString()
 
-        // Encode payload
-        let payloadData = try jsonEncoder.encode(payload)
-        let payloadB64 = payloadData.base64URLEncodedString()
-
-        // Create signing input
         let signingInput = "\(headerB64).\(payloadB64)"
-        let signingData = Data(signingInput.utf8)
+        let signature = try privateKey.signature(for: Data(signingInput.utf8))
 
-        // Sign
-        let signature = try privateKey.signature(for: signingData)
-        let signatureB64 = signature.rawRepresentation.base64URLEncodedString()
-
-        return "\(signingInput).\(signatureB64)"
+        return "\(signingInput).\(signature.rawRepresentation.base64URLEncodedString())"
     }
 }
 
-// MARK: - Base64URL Extension
+// MARK: - Base64URL
 
 extension Data {
-    /// Initialize from base64url encoded string
-    init?(base64URLEncoded string: String) {
-        var base64 = string
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
+    /// Decode base64url directly from UTF-8 bytes.
+    ///
+    /// The obvious implementation — three `replacingOccurrences` calls plus
+    /// padding concatenation — copies the whole string four times for every
+    /// JWT segment. This decodes in a single pass with no intermediate
+    /// `String`.
+    init?(base64URLEncoded utf8: some Collection<UInt8>) {
+        var bytes = [UInt8]()
+        bytes.reserveCapacity((utf8.count / 4) * 3 + 2)
 
-        // Add padding if needed
-        let remainder = base64.count % 4
-        if remainder > 0 {
-            base64 += String(repeating: "=", count: 4 - remainder)
+        var accumulator: UInt32 = 0
+        var bitsCollected = 0
+
+        for byte in utf8 {
+            let sextet: UInt32
+            switch byte {
+            case UInt8(ascii: "A")...UInt8(ascii: "Z"):
+                sextet = UInt32(byte - UInt8(ascii: "A"))
+            case UInt8(ascii: "a")...UInt8(ascii: "z"):
+                sextet = UInt32(byte - UInt8(ascii: "a")) + 26
+            case UInt8(ascii: "0")...UInt8(ascii: "9"):
+                sextet = UInt32(byte - UInt8(ascii: "0")) + 52
+            case UInt8(ascii: "-"), UInt8(ascii: "+"):
+                sextet = 62
+            case UInt8(ascii: "_"), UInt8(ascii: "/"):
+                sextet = 63
+            case UInt8(ascii: "="):
+                continue
+            default:
+                return nil
+            }
+
+            accumulator = (accumulator << 6) | sextet
+            bitsCollected += 6
+            if bitsCollected >= 8 {
+                bitsCollected -= 8
+                bytes.append(UInt8((accumulator >> UInt32(bitsCollected)) & 0xFF))
+            }
         }
 
-        self.init(base64Encoded: base64)
+        // A trailing group of a single base64 character encodes no whole byte
+        // and means the input was truncated.
+        guard bitsCollected < 6 else { return nil }
+
+        self = Data(bytes)
+    }
+
+    /// Initialize from a base64url encoded string
+    init?(base64URLEncoded string: String) {
+        self.init(base64URLEncoded: Array(string.utf8))
     }
 
     /// Encode as base64url string
     func base64URLEncodedString() -> String {
-        return base64EncodedString()
-            .replacingOccurrences(of: "+", with: "-")
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "=", with: "")
+        var encoded = base64EncodedString()
+        var result = [UInt8]()
+        result.reserveCapacity(encoded.utf8.count)
+        for byte in encoded.utf8 {
+            switch byte {
+            case UInt8(ascii: "+"): result.append(UInt8(ascii: "-"))
+            case UInt8(ascii: "/"): result.append(UInt8(ascii: "_"))
+            case UInt8(ascii: "="): continue
+            default: result.append(byte)
+            }
+        }
+        encoded = String(decoding: result, as: UTF8.self)
+        return encoded
     }
 }

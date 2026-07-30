@@ -49,7 +49,7 @@ struct ExampleSSFReceiver {
             // Start polling for events using the transmitter-supplied endpoint
             let pollService = try await receiver.startPolling(
                 stream: caepStream,
-                configuration: PollDeliveryConfiguration(pollInterval: 10.0),
+                configuration: PollDeliveryConfiguration(pollInterval: .seconds(10)),
                 eventHandler: eventHandler
             )
 
@@ -105,7 +105,7 @@ struct ExampleSSFReceiver {
                 let verification = try await receiver.verifyStreamAndAwaitEvent(
                     id: caepStream.stream_id,
                     state: "example-verification",
-                    timeout: 30
+                    timeout: .seconds(30)
                 )
                 logger.info("Stream verified; transmitter echoed state: \(verification.state ?? "nil")")
             } catch {
@@ -122,7 +122,7 @@ struct ExampleSSFReceiver {
                     caepStream.stream_id,
                     endpoint: pollEndpoint,
                     receiver: receiver,
-                    configuration: PollDeliveryConfiguration(pollInterval: 15.0),
+                    configuration: PollDeliveryConfiguration(pollInterval: .seconds(15)),
                     eventHandler: eventHandler
                 )
                 logger.info("Added stream to multi-poll manager")

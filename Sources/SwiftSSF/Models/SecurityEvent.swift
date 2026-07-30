@@ -64,8 +64,7 @@ extension SecurityEventPayload {
     /// Returns nil when the SET doesn't contain that event type.
     public func event<T: Decodable>(_ type: String, as: T.Type) throws -> T? {
         guard let raw = events[type] else { return nil }
-        let data = try JSONEncoder().encode(raw)
-        return try JSONDecoder().decode(T.self, from: data)
+        return try JSONValue.object(raw).decode(as: T.self)
     }
 
     /// The event type URIs present in this SET
@@ -168,14 +167,14 @@ public struct SessionRevokedEvent: Codable, Sendable {
 
 public struct TokenClaimsChangeEvent: Codable, Sendable {
     /// REQUIRED: claims that changed with their new values
-    public let claims: [String: AnyCodable]
+    public let claims: [String: JSONValue]
     public let initiating_entity: String?
     public let reason_admin: [String: String]?
     public let reason_user: [String: String]?
     public let event_timestamp: Int64?
 
     public init(
-        claims: [String: AnyCodable],
+        claims: [String: JSONValue],
         initiating_entity: String? = nil,
         reason_admin: [String: String]? = nil,
         reason_user: [String: String]? = nil,

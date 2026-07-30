@@ -1,12 +1,12 @@
-import XCTest
+import Testing
 @testable import SwiftSSF
 import Foundation
 import Crypto
 import _CryptoExtras
 
-final class JWTProcessorTests: XCTestCase {
+@Suite struct JWTProcessorTests {
     
-    func testJWTParsingWithoutValidation() async throws {
+    @Test func jWTParsingWithoutValidation() async throws {
         let processor = JWTProcessor()
         
         // Create a simple JWT for testing (header.payload.signature)
@@ -23,61 +23,61 @@ final class JWTProcessorTests: XCTestCase {
         
         let jwt = "\(headerB64).\(payloadB64).\(signatureB64)"
         
-        let (parsedHeader, parsedPayload) = try await processor.parseJWT(jwt)
+        let (parsedHeader, parsedPayload) = try processor.parseJWT(jwt)
         
-        XCTAssertEqual(parsedHeader.alg, "ES256")
-        XCTAssertEqual(parsedHeader.typ, "JWT")
-        XCTAssertEqual(parsedHeader.kid, "test-key")
+        #expect(parsedHeader.alg == "ES256")
+        #expect(parsedHeader.typ == "JWT")
+        #expect(parsedHeader.kid == "test-key")
         
-        XCTAssertEqual(parsedPayload["iss"] as? String, "https://example.com")
-        XCTAssertEqual(parsedPayload["jti"] as? String, "test-123")
-        XCTAssertEqual(parsedPayload["iat"] as? Int, 1234567890)
+        #expect(parsedPayload["iss"]?.stringValue == "https://example.com")
+        #expect(parsedPayload["jti"]?.stringValue == "test-123")
+        #expect(parsedPayload["iat"]?.int64Value == 1234567890)
     }
     
-    func testInvalidJWTFormat() async throws {
+    @Test func invalidJWTFormat() async throws {
         let processor = JWTProcessor()
         
         // Test invalid JWT with wrong number of parts
         do {
-            _ = try await processor.parseJWT("invalid.jwt")
-            XCTFail("Should have thrown an error for invalid JWT format")
+            _ = try processor.parseJWT("invalid.jwt")
+            Issue.record("Should have thrown an error for invalid JWT format")
         } catch SSFError.invalidJWT(let message) {
-            XCTAssertTrue(message.contains("exactly 3 parts"))
+            #expect(message.contains("exactly 3 parts"))
         }
     }
     
-    func testCreateSecurityEventToken() async throws {
+    @Test func createSecurityEventToken() async throws {
         let processor = JWTProcessor()
         let privateKey = P256.Signing.PrivateKey()
         
         let issuer = URL(string: "https://transmitter.example.com")!
         let audience = ["test-receiver"]
-        let events: [String: [String: AnyCodable]] = [:]
+        let events: [String: [String: JSONValue]] = [:]
         
-        let token = try await processor.createSecurityEventToken(
+        let token = try processor.createSecurityEventToken(
             issuer: issuer,
             audience: audience,
             events: events,
             privateKey: privateKey
         )
         
-        XCTAssertEqual(token.header.alg, "ES256")
-        XCTAssertEqual(token.payload.iss, issuer)
-        XCTAssertEqual(token.payload.aud, audience)
-        XCTAssertNotNil(token.payload.jti)
+        #expect(token.header.alg == "ES256")
+        #expect(token.payload.iss == issuer)
+        #expect(token.payload.aud == audience)
+        #expect(token.payload.jti != nil)
     }
     
-    func testSecurityEventTokenValidation() async throws {
+    @Test func securityEventTokenValidation() async throws {
         let processor = JWTProcessor()
         let privateKey = P256.Signing.PrivateKey()
         let publicKey = privateKey.publicKey
         
         let issuer = URL(string: "https://transmitter.example.com")!
         let audience = ["test-receiver"]
-        let events: [String: [String: AnyCodable]] = [:]
+        let events: [String: [String: JSONValue]] = [:]
         
         // Create a token
-        let token = try await processor.createSecurityEventToken(
+        let token = try processor.createSecurityEventToken(
             issuer: issuer,
             audience: audience,
             events: events,
@@ -85,28 +85,28 @@ final class JWTProcessorTests: XCTestCase {
         )
         
         // Validate the token
-        let validatedToken = try await processor.parseSecurityEventToken(
+        let validatedToken = try processor.parseSecurityEventToken(
             token.rawToken,
             expectedIssuer: issuer,
             expectedAudience: audience,
             key: .es256(publicKey)
         )
         
-        XCTAssertEqual(validatedToken.payload.iss, issuer)
-        XCTAssertEqual(validatedToken.payload.aud, audience)
+        #expect(validatedToken.payload.iss == issuer)
+        #expect(validatedToken.payload.aud == audience)
     }
     
-    func testSignatureVerificationFailure() async throws {
+    @Test func signatureVerificationFailure() async throws {
         let processor = JWTProcessor()
         let privateKey = P256.Signing.PrivateKey()
         let wrongPublicKey = P256.Signing.PrivateKey().publicKey // Different key
         
         let issuer = URL(string: "https://transmitter.example.com")!
         let audience = ["test-receiver"]
-        let events: [String: [String: AnyCodable]] = [:]
+        let events: [String: [String: JSONValue]] = [:]
         
         // Create a token with one key
-        let token = try await processor.createSecurityEventToken(
+        let token = try processor.createSecurityEventToken(
             issuer: issuer,
             audience: audience,
             events: events,
@@ -115,29 +115,29 @@ final class JWTProcessorTests: XCTestCase {
         
         // Try to validate with wrong key
         do {
-            _ = try await processor.parseSecurityEventToken(
+            _ = try processor.parseSecurityEventToken(
                 token.rawToken,
                 expectedIssuer: issuer,
                 expectedAudience: audience,
                 key: .es256(wrongPublicKey)
             )
-            XCTFail("Should have thrown signature verification error")
+            Issue.record("Should have thrown signature verification error")
         } catch SSFError.signatureVerificationFailed {
             // Expected error
         }
     }
     
-    func testIssuerValidation() async throws {
+    @Test func issuerValidation() async throws {
         let processor = JWTProcessor()
         let privateKey = P256.Signing.PrivateKey()
         
         let issuer = URL(string: "https://transmitter.example.com")!
         let wrongIssuer = URL(string: "https://wrong.example.com")!
         let audience = ["test-receiver"]
-        let events: [String: [String: AnyCodable]] = [:]
+        let events: [String: [String: JSONValue]] = [:]
         
         // Create a token
-        let token = try await processor.createSecurityEventToken(
+        let token = try processor.createSecurityEventToken(
             issuer: issuer,
             audience: audience,
             events: events,
@@ -146,29 +146,29 @@ final class JWTProcessorTests: XCTestCase {
         
         // Try to validate with wrong issuer
         do {
-            _ = try await processor.parseSecurityEventToken(
+            _ = try processor.parseSecurityEventToken(
                 token.rawToken,
                 expectedIssuer: wrongIssuer,
                 expectedAudience: audience,
                 key: .es256(privateKey.publicKey)
             )
-            XCTFail("Should have thrown invalid issuer error")
+            Issue.record("Should have thrown invalid issuer error")
         } catch SSFError.invalidIssuer {
             // Expected error
         }
     }
     
-    func testAudienceValidation() async throws {
+    @Test func audienceValidation() async throws {
         let processor = JWTProcessor()
         let privateKey = P256.Signing.PrivateKey()
         
         let issuer = URL(string: "https://transmitter.example.com")!
         let audience = ["test-receiver"]
         let wrongAudience = ["wrong-receiver"]
-        let events: [String: [String: AnyCodable]] = [:]
+        let events: [String: [String: JSONValue]] = [:]
         
         // Create a token
-        let token = try await processor.createSecurityEventToken(
+        let token = try processor.createSecurityEventToken(
             issuer: issuer,
             audience: audience,
             events: events,
@@ -177,13 +177,13 @@ final class JWTProcessorTests: XCTestCase {
         
         // Try to validate with wrong audience
         do {
-            _ = try await processor.parseSecurityEventToken(
+            _ = try processor.parseSecurityEventToken(
                 token.rawToken,
                 expectedIssuer: issuer,
                 expectedAudience: wrongAudience,
                 key: .es256(privateKey.publicKey)
             )
-            XCTFail("Should have thrown invalid audience error")
+            Issue.record("Should have thrown invalid audience error")
         } catch SSFError.invalidAudience {
             // Expected error
         }
@@ -191,7 +191,7 @@ final class JWTProcessorTests: XCTestCase {
 
     // MARK: - SET type header validation
 
-    func testRejectsTokenWithoutSETType() async throws {
+    @Test func rejectsTokenWithoutSETType() async throws {
         let processor = JWTProcessor()
         let privateKey = P256.Signing.PrivateKey()
 
@@ -204,14 +204,14 @@ final class JWTProcessorTests: XCTestCase {
         )
 
         do {
-            _ = try await processor.parseSecurityEventToken(token, key: .es256(privateKey.publicKey))
-            XCTFail("Should have rejected typ JWT")
+            _ = try processor.parseSecurityEventToken(token, key: .es256(privateKey.publicKey))
+            Issue.record("Should have rejected typ JWT")
         } catch SSFError.invalidJWT(let message) {
-            XCTAssertTrue(message.contains("typ"))
+            #expect(message.contains("typ"))
         }
     }
 
-    func testAcceptsApplicationPrefixedSETType() async throws {
+    @Test func acceptsApplicationPrefixedSETType() async throws {
         let processor = JWTProcessor()
         let privateKey = P256.Signing.PrivateKey()
 
@@ -221,13 +221,13 @@ final class JWTProcessorTests: XCTestCase {
             privateKey: privateKey
         )
 
-        let parsed = try await processor.parseSecurityEventToken(token, key: .es256(privateKey.publicKey))
-        XCTAssertEqual(parsed.payload.jti, "j1")
+        let parsed = try processor.parseSecurityEventToken(token, key: .es256(privateKey.publicKey))
+        #expect(parsed.payload.jti == "j1")
     }
 
     // MARK: - RS256
 
-    func testRS256Verification() async throws {
+    @Test func rS256Verification() async throws {
         let processor = JWTProcessor()
         let privateKey = try _RSA.Signing.PrivateKey(keySize: .bits2048)
 
@@ -236,24 +236,24 @@ final class JWTProcessorTests: XCTestCase {
             privateKey: privateKey
         )
 
-        let parsed = try await processor.parseSecurityEventToken(
+        let parsed = try processor.parseSecurityEventToken(
             token,
             expectedAudience: ["r1"],
             key: .rs256(privateKey.publicKey)
         )
-        XCTAssertEqual(parsed.payload.jti, "rs-1")
+        #expect(parsed.payload.jti == "rs-1")
 
         // Wrong RSA key must fail
         let otherKey = try _RSA.Signing.PrivateKey(keySize: .bits2048)
         do {
-            _ = try await processor.parseSecurityEventToken(token, key: .rs256(otherKey.publicKey))
-            XCTFail("Should have failed with wrong RSA key")
+            _ = try processor.parseSecurityEventToken(token, key: .rs256(otherKey.publicKey))
+            Issue.record("Should have failed with wrong RSA key")
         } catch SSFError.signatureVerificationFailed {
             // Expected
         }
     }
 
-    func testAlgorithmKeyMismatchRejected() async throws {
+    @Test func algorithmKeyMismatchRejected() async throws {
         let processor = JWTProcessor()
         let ecKey = P256.Signing.PrivateKey()
 
@@ -267,16 +267,16 @@ final class JWTProcessorTests: XCTestCase {
 
         let rsaKey = try _RSA.Signing.PrivateKey(keySize: .bits2048)
         do {
-            _ = try await processor.parseSecurityEventToken(token, key: .rs256(rsaKey.publicKey))
-            XCTFail("Should have rejected alg/key mismatch")
+            _ = try processor.parseSecurityEventToken(token, key: .rs256(rsaKey.publicKey))
+            Issue.record("Should have rejected alg/key mismatch")
         } catch SSFError.unsupportedAlgorithm(let alg) {
-            XCTAssertEqual(alg, "ES256")
+            #expect(alg == "ES256")
         }
     }
 
     // MARK: - Audience forms
 
-    func testAudienceAsSingleString() async throws {
+    @Test func audienceAsSingleString() async throws {
         let processor = JWTProcessor()
         let privateKey = P256.Signing.PrivateKey()
 
@@ -287,17 +287,17 @@ final class JWTProcessorTests: XCTestCase {
             privateKey: privateKey
         )
 
-        let parsed = try await processor.parseSecurityEventToken(
+        let parsed = try processor.parseSecurityEventToken(
             token,
             expectedAudience: ["receiver-1"],
             key: .es256(privateKey.publicKey)
         )
-        XCTAssertEqual(parsed.payload.aud, ["receiver-1"])
+        #expect(parsed.payload.aud == ["receiver-1"])
     }
 
     // MARK: - Issuer normalization
 
-    func testIssuerTrailingSlashAccepted() async throws {
+    @Test func issuerTrailingSlashAccepted() async throws {
         let processor = JWTProcessor()
         let privateKey = P256.Signing.PrivateKey()
 
@@ -308,15 +308,15 @@ final class JWTProcessorTests: XCTestCase {
             privateKey: privateKey
         )
 
-        let parsed = try await processor.parseSecurityEventToken(
+        let parsed = try processor.parseSecurityEventToken(
             token,
             expectedIssuer: URL(string: "https://tr.example.com")!,
             key: .es256(privateKey.publicKey)
         )
-        XCTAssertEqual(parsed.payload.jti, "j1")
+        #expect(parsed.payload.jti == "j1")
     }
 
-    func testIssuerSchemeAndHostCaseInsensitive() async throws {
+    @Test func issuerSchemeAndHostCaseInsensitive() async throws {
         let processor = JWTProcessor()
         let privateKey = P256.Signing.PrivateKey()
 
@@ -326,15 +326,15 @@ final class JWTProcessorTests: XCTestCase {
             privateKey: privateKey
         )
 
-        let parsed = try await processor.parseSecurityEventToken(
+        let parsed = try processor.parseSecurityEventToken(
             token,
             expectedIssuer: URL(string: "https://tr.example.com")!,
             key: .es256(privateKey.publicKey)
         )
-        XCTAssertEqual(parsed.payload.jti, "j1")
+        #expect(parsed.payload.jti == "j1")
     }
 
-    func testIssuerDefaultPortStripped() async throws {
+    @Test func issuerDefaultPortStripped() async throws {
         let processor = JWTProcessor()
         let privateKey = P256.Signing.PrivateKey()
 
@@ -344,15 +344,15 @@ final class JWTProcessorTests: XCTestCase {
             privateKey: privateKey
         )
 
-        let parsed = try await processor.parseSecurityEventToken(
+        let parsed = try processor.parseSecurityEventToken(
             token,
             expectedIssuer: URL(string: "https://tr.example.com/path")!,
             key: .es256(privateKey.publicKey)
         )
-        XCTAssertEqual(parsed.payload.jti, "j1")
+        #expect(parsed.payload.jti == "j1")
     }
 
-    func testIssuerDistinctPathStillRejected() async throws {
+    @Test func issuerDistinctPathStillRejected() async throws {
         let processor = JWTProcessor()
         let privateKey = P256.Signing.PrivateKey()
 
@@ -364,12 +364,12 @@ final class JWTProcessorTests: XCTestCase {
         )
 
         do {
-            _ = try await processor.parseSecurityEventToken(
+            _ = try processor.parseSecurityEventToken(
                 token,
                 expectedIssuer: URL(string: "https://tr.example.com/b")!,
                 key: .es256(privateKey.publicKey)
             )
-            XCTFail("Should have rejected a different issuer path")
+            Issue.record("Should have rejected a different issuer path")
         } catch SSFError.invalidIssuer {
             // Expected
         }
@@ -377,7 +377,7 @@ final class JWTProcessorTests: XCTestCase {
 
     // MARK: - Strict audience validation
 
-    func testStrictAudienceRejectsAdditionalReceivers() async throws {
+    @Test func strictAudienceRejectsAdditionalReceivers() async throws {
         let processor = JWTProcessor()
         let privateKey = P256.Signing.PrivateKey()
 
@@ -389,28 +389,28 @@ final class JWTProcessorTests: XCTestCase {
         )
 
         do {
-            _ = try await processor.parseSecurityEventToken(
+            _ = try processor.parseSecurityEventToken(
                 token,
                 expectedAudience: ["r1"],
                 audienceValidation: .strict,
                 key: .es256(privateKey.publicKey)
             )
-            XCTFail("Should have rejected multi-audience token in strict mode")
+            Issue.record("Should have rejected multi-audience token in strict mode")
         } catch SSFError.invalidAudience {
             // Expected
         }
 
         // The same token is fine under the default overlap policy.
-        let parsed = try await processor.parseSecurityEventToken(
+        let parsed = try processor.parseSecurityEventToken(
             token,
             expectedAudience: ["r1"],
             audienceValidation: .anyOverlap,
             key: .es256(privateKey.publicKey)
         )
-        XCTAssertEqual(parsed.payload.aud, ["r1", "r2"])
+        #expect(parsed.payload.aud == ["r1", "r2"])
     }
 
-    func testStrictAudienceAcceptsSoleMatch() async throws {
+    @Test func strictAudienceAcceptsSoleMatch() async throws {
         let processor = JWTProcessor()
         let privateKey = P256.Signing.PrivateKey()
 
@@ -420,16 +420,16 @@ final class JWTProcessorTests: XCTestCase {
             privateKey: privateKey
         )
 
-        let parsed = try await processor.parseSecurityEventToken(
+        let parsed = try processor.parseSecurityEventToken(
             token,
             expectedAudience: ["r1", "r2"],
             audienceValidation: .strict,
             key: .es256(privateKey.publicKey)
         )
-        XCTAssertEqual(parsed.payload.aud, ["r1"])
+        #expect(parsed.payload.aud == ["r1"])
     }
 
-    func testMissingAudienceRejectedWhenExpected() async throws {
+    @Test func missingAudienceRejectedWhenExpected() async throws {
         let processor = JWTProcessor()
         let privateKey = P256.Signing.PrivateKey()
 
@@ -441,18 +441,18 @@ final class JWTProcessorTests: XCTestCase {
         )
 
         do {
-            _ = try await processor.parseSecurityEventToken(
+            _ = try processor.parseSecurityEventToken(
                 token,
                 expectedAudience: ["r1"],
                 key: .es256(privateKey.publicKey)
             )
-            XCTFail("Should have rejected missing aud when expectation configured")
+            Issue.record("Should have rejected missing aud when expectation configured")
         } catch SSFError.invalidAudience {
             // Expected
         }
     }
 
-    func testMissingAudienceAcceptedWhenNoExpectation() async throws {
+    @Test func missingAudienceAcceptedWhenNoExpectation() async throws {
         let processor = JWTProcessor()
         let privateKey = P256.Signing.PrivateKey()
 
@@ -463,11 +463,11 @@ final class JWTProcessorTests: XCTestCase {
             privateKey: privateKey
         )
 
-        let parsed = try await processor.parseSecurityEventToken(
+        let parsed = try processor.parseSecurityEventToken(
             token,
             key: .es256(privateKey.publicKey)
         )
-        XCTAssertNil(parsed.payload.aud)
+        #expect(parsed.payload.aud == nil)
     }
 
     // MARK: - Test helpers
@@ -491,9 +491,9 @@ final class JWTProcessorTests: XCTestCase {
 
 // MARK: - JWK conversion tests
 
-final class JWKSClientTests: XCTestCase {
+@Suite struct JWKSClientTests {
 
-    func testECJWKConversion() throws {
+    @Test func eCJWKConversion() throws {
         let privateKey = P256.Signing.PrivateKey()
         let x963 = privateKey.publicKey.x963Representation
         // x963 = 0x04 || x (32 bytes) || y (32 bytes)
@@ -510,12 +510,13 @@ final class JWKSClientTests: XCTestCase {
         )
 
         guard case .es256(let key) = try jwk.toVerificationKey() else {
-            return XCTFail("Expected ES256 key")
+            Issue.record("Expected ES256 key")
+            return
         }
-        XCTAssertEqual(key.x963Representation, x963)
+        #expect(key.x963Representation == x963)
     }
 
-    func testRSAJWKConversion() throws {
+    @Test func rSAJWKConversion() throws {
         let privateKey = try _RSA.Signing.PrivateKey(keySize: .bits2048)
         let publicKey = privateKey.publicKey
 
@@ -529,13 +530,14 @@ final class JWKSClientTests: XCTestCase {
         )
 
         guard case .rs256 = try jwk.toVerificationKey() else {
-            return XCTFail("Expected RS256 key")
+            Issue.record("Expected RS256 key")
+            return
         }
     }
 
-    func testUnsupportedKeyTypeThrows() throws {
+    @Test func unsupportedKeyTypeThrows() throws {
         let jwk = JWK(kty: "OKP", kid: "ed-key", crv: "Ed25519")
-        XCTAssertThrowsError(try jwk.toVerificationKey())
+        #expect(throws: (any Error).self) { try jwk.toVerificationKey() }
     }
 }
 

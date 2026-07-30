@@ -1,9 +1,10 @@
-import XCTest
+import Testing
 @testable import SwiftSSF
 import Foundation
 import Crypto
 import NIO
 import NIOHTTP1
+import Synchronization
 
 /// A minimal in-process SSF transmitter used to drive lifecycle reactions:
 /// serves discovery, answers verification requests with 204, and hands out
@@ -14,90 +15,77 @@ final class MockTransmitter: @unchecked Sendable {
     private let state: SharedState
 
     /// Thread-safe backing store shared with the channel handlers.
-    final class SharedState: @unchecked Sendable {
-        private let lock = NSLock()
-        private var _queued: [String] = []
-        /// Staged poll responses, each a set of SETs plus a moreAvailable flag.
-        /// Consumed one per poll before the flat `_queued` fallback.
-        private var _batches: [(sets: [String], more: Bool)] = []
-        /// SET to enqueue for delivery whenever a verification request arrives.
-        private var _onVerify: String?
-        private var _verifyCount = 0
-        /// Bodies of ack-only poll requests (maxEvents: 0), for asserting that
-        /// delivered SETs were acknowledged.
-        private var _ackBodies: [String] = []
-        /// When true, ack-only requests fail with 500.
-        private var _failAcks = false
-        /// When true, the discovery document omits `verification_endpoint`.
-        private var _omitVerificationEndpoint = false
-
-        func enqueue(_ set: String) {
-            lock.lock(); defer { lock.unlock() }
-            _queued.append(set)
+    ///
+    /// One `Mutex` over a single struct, rather than an `NSLock` guarding a
+    /// pile of `_`-prefixed vars: scoped locking makes it impossible to hold
+    /// the lock across an `await`, and the type is genuinely `Sendable`
+    /// instead of `@unchecked`.
+    final class SharedState: Sendable {
+        private struct Storage {
+            var queued: [String] = []
+            /// Staged poll responses, each a set of SETs plus a moreAvailable
+            /// flag. Consumed one per poll before the flat `queued` fallback.
+            var batches: [(sets: [String], more: Bool)] = []
+            /// SET to enqueue for delivery whenever a verification request arrives.
+            var onVerify: String?
+            var verifyCount = 0
+            /// Bodies of ack-only poll requests (maxEvents: 0), for asserting
+            /// that delivered SETs were acknowledged.
+            var ackBodies: [String] = []
+            /// When true, ack-only requests fail with 500.
+            var failAcks = false
+            /// When true, the discovery document omits `verification_endpoint`.
+            var omitVerificationEndpoint = false
+            /// How many discovery requests have been served, for asserting that
+            /// concurrent callers share a single fetch.
+            var discoveryCount = 0
         }
 
+        private let storage = Mutex(Storage())
+
+        func recordDiscovery() { storage.withLock { $0.discoveryCount += 1 } }
+        var discoveryCount: Int { storage.withLock { $0.discoveryCount } }
+
+        func enqueue(_ set: String) { storage.withLock { $0.queued.append(set) } }
         func enqueueBatch(_ sets: [String], more: Bool) {
-            lock.lock(); defer { lock.unlock() }
-            _batches.append((sets, more))
+            storage.withLock { $0.batches.append((sets, more)) }
         }
 
-        func recordAck(_ body: String) {
-            lock.lock(); defer { lock.unlock() }
-            _ackBodies.append(body)
-        }
+        func recordAck(_ body: String) { storage.withLock { $0.ackBodies.append(body) } }
+        var ackBodies: [String] { storage.withLock { $0.ackBodies } }
 
-        var ackBodies: [String] {
-            lock.lock(); defer { lock.unlock() }
-            return _ackBodies
-        }
-
-        func setFailAcks(_ value: Bool) {
-            lock.lock(); defer { lock.unlock() }
-            _failAcks = value
-        }
-
-        var failAcks: Bool {
-            lock.lock(); defer { lock.unlock() }
-            return _failAcks
-        }
+        func setFailAcks(_ value: Bool) { storage.withLock { $0.failAcks = value } }
+        var failAcks: Bool { storage.withLock { $0.failAcks } }
 
         func setOmitVerificationEndpoint(_ value: Bool) {
-            lock.lock(); defer { lock.unlock() }
-            _omitVerificationEndpoint = value
+            storage.withLock { $0.omitVerificationEndpoint = value }
         }
-
         var omitVerificationEndpoint: Bool {
-            lock.lock(); defer { lock.unlock() }
-            return _omitVerificationEndpoint
+            storage.withLock { $0.omitVerificationEndpoint }
         }
 
-        func setOnVerify(_ set: String?) {
-            lock.lock(); defer { lock.unlock() }
-            _onVerify = set
-        }
-
-        var verifyCount: Int {
-            lock.lock(); defer { lock.unlock() }
-            return _verifyCount
-        }
+        func setOnVerify(_ set: String?) { storage.withLock { $0.onVerify = set } }
+        var verifyCount: Int { storage.withLock { $0.verifyCount } }
 
         /// Called by the /verify handler.
         func recordVerify() {
-            lock.lock(); defer { lock.unlock() }
-            _verifyCount += 1
-            if let set = _onVerify { _queued.append(set) }
+            storage.withLock {
+                $0.verifyCount += 1
+                if let set = $0.onVerify { $0.queued.append(set) }
+            }
         }
 
         /// The next poll response: a staged batch if any, else all flat-queued
         /// SETs (with moreAvailable = false).
         func nextResponse() -> (sets: [String], more: Bool) {
-            lock.lock(); defer { lock.unlock() }
-            if !_batches.isEmpty {
-                return _batches.removeFirst()
+            storage.withLock { storage in
+                if !storage.batches.isEmpty {
+                    return storage.batches.removeFirst()
+                }
+                let out = storage.queued
+                storage.queued.removeAll()
+                return (out, false)
             }
-            let out = _queued
-            _queued.removeAll()
-            return (out, false)
         }
     }
 
@@ -115,6 +103,7 @@ final class MockTransmitter: @unchecked Sendable {
     func enqueueBatch(_ sets: [String], more: Bool) { state.enqueueBatch(sets, more: more) }
     func deliverOnVerify(_ set: String?) { state.setOnVerify(set) }
     var verifyCount: Int { state.verifyCount }
+    var discoveryCount: Int { state.discoveryCount }
     var ackBodies: [String] { state.ackBodies }
     func failAcks(_ value: Bool = true) { state.setFailAcks(value) }
     func omitVerificationEndpoint(_ value: Bool = true) { state.setOmitVerificationEndpoint(value) }
@@ -178,6 +167,7 @@ final class MockTransmitter: @unchecked Sendable {
 
             switch path {
             case "/.well-known/ssf-configuration":
+                state.recordDiscovery()
                 writeJSON(context: context, status: .ok,
                           body: MockTransmitter.configJSON(base: base, omitVerification: state.omitVerificationEndpoint))
 
@@ -221,7 +211,10 @@ final class MockTransmitter: @unchecked Sendable {
             var buffer = context.channel.allocator.buffer(capacity: body.utf8.count)
             buffer.writeString(body)
             context.write(wrapOutboundOut(.body(.byteBuffer(buffer))), promise: nil)
-            context.writeAndFlush(wrapOutboundOut(.end(nil))).whenComplete { _ in context.close(promise: nil) }
+            do {
+                let channel = context.channel
+                context.writeAndFlush(wrapOutboundOut(.end(nil))).whenComplete { _ in channel.close(promise: nil) }
+            }
         }
 
         private func writeEmpty(context: ChannelHandlerContext, status: HTTPResponseStatus) {
@@ -229,23 +222,26 @@ final class MockTransmitter: @unchecked Sendable {
             headers.add(name: "Content-Length", value: "0")
             headers.add(name: "Connection", value: "close")
             context.write(wrapOutboundOut(.head(HTTPResponseHead(version: .http1_1, status: status, headers: headers))), promise: nil)
-            context.writeAndFlush(wrapOutboundOut(.end(nil))).whenComplete { _ in context.close(promise: nil) }
+            do {
+                let channel = context.channel
+                context.writeAndFlush(wrapOutboundOut(.end(nil))).whenComplete { _ in channel.close(promise: nil) }
+            }
         }
     }
 }
 
-final class StreamLifecycleTests: XCTestCase {
+@Suite struct StreamLifecycleTests {
     private let signingKey = P256.Signing.PrivateKey()
 
     /// Build a signed SET carrying a single framework event, optionally naming
     /// the stream it applies to via an opaque `sub_id`.
     private func makeSET(
         issuer: URL,
-        events: [String: [String: AnyCodable]],
+        events: [String: [String: JSONValue]],
         streamID: String? = nil
     ) async throws -> String {
         let processor = JWTProcessor()
-        let token = try await processor.createSecurityEventToken(
+        let token = try processor.createSecurityEventToken(
             issuer: issuer,
             audience: ["receiver"],
             events: events,
@@ -264,45 +260,47 @@ final class StreamLifecycleTests: XCTestCase {
 
     // MARK: - Broadcasting
 
-    func testBroadcastsStreamUpdatedEvent() async throws {
+    @Test func broadcastsStreamUpdatedEvent() async throws {
         let issuer = URL(string: "https://tr.example.com")!
         let receiver = SSFReceiver(configuration: .init(transmitterURL: issuer, allowUnverifiedTokens: true))
 
         var iterator = await receiver.lifecycleEvents().makeAsyncIterator()
 
         let set = try await makeSET(issuer: issuer, events: [
-            SSFEventTypes.streamUpdated: ["status": AnyCodable("paused"), "reason": AnyCodable("maintenance")]
+            SSFEventTypes.streamUpdated: ["status": .string("paused"), "reason": .string("maintenance")]
         ])
         _ = try await receiver.processSecurityEventToken(set, handler: RecordingEventHandler())
 
         let event = await iterator.next()
         guard case .statusChanged(let updated)? = event?.payload else {
-            return XCTFail("Expected statusChanged, got \(String(describing: event?.payload))")
+            Issue.record("Expected statusChanged, got \(String(describing: event?.payload))")
+            return
         }
-        XCTAssertEqual(updated.status, .paused)
-        XCTAssertEqual(updated.reason, "maintenance")
-        XCTAssertNil(event?.pollEndpoint) // processed directly, no poll context
+        #expect(updated.status == .paused)
+        #expect(updated.reason == "maintenance")
+        #expect(event?.pollEndpoint == nil) // processed directly, no poll context
     }
 
-    func testBroadcastsVerificationEvent() async throws {
+    @Test func broadcastsVerificationEvent() async throws {
         let issuer = URL(string: "https://tr.example.com")!
         let receiver = SSFReceiver(configuration: .init(transmitterURL: issuer, allowUnverifiedTokens: true))
 
         var iterator = await receiver.lifecycleEvents().makeAsyncIterator()
 
         let set = try await makeSET(issuer: issuer, events: [
-            SSFEventTypes.verification: ["state": AnyCodable("abc-123")]
+            SSFEventTypes.verification: ["state": .string("abc-123")]
         ])
         _ = try await receiver.processSecurityEventToken(set, handler: RecordingEventHandler())
 
         let event = await iterator.next()
         guard case .verified(let verification)? = event?.payload else {
-            return XCTFail("Expected verified, got \(String(describing: event?.payload))")
+            Issue.record("Expected verified, got \(String(describing: event?.payload))")
+            return
         }
-        XCTAssertEqual(verification.state, "abc-123")
+        #expect(verification.state == "abc-123")
     }
 
-    func testNonFrameworkEventIsNotBroadcast() async throws {
+    @Test func nonFrameworkEventIsNotBroadcast() async throws {
         let issuer = URL(string: "https://tr.example.com")!
         let receiver = SSFReceiver(configuration: .init(transmitterURL: issuer, allowUnverifiedTokens: true))
 
@@ -314,20 +312,21 @@ final class StreamLifecycleTests: XCTestCase {
 
         // Then a framework event; the iterator should yield the framework one first.
         let updated = try await makeSET(issuer: issuer, events: [
-            SSFEventTypes.streamUpdated: ["status": AnyCodable("disabled")]
+            SSFEventTypes.streamUpdated: ["status": .string("disabled")]
         ])
         _ = try await receiver.processSecurityEventToken(updated, handler: RecordingEventHandler())
 
         let event = await iterator.next()
         guard case .statusChanged(let status)? = event?.payload else {
-            return XCTFail("Expected statusChanged, got \(String(describing: event?.payload))")
+            Issue.record("Expected statusChanged, got \(String(describing: event?.payload))")
+            return
         }
-        XCTAssertEqual(status.status, .disabled)
+        #expect(status.status == .disabled)
     }
 
     // MARK: - verifyStreamAndAwaitEvent
 
-    func testVerifyStreamAndAwaitEventReturnsCorrelatedEvent() async throws {
+    @Test func verifyStreamAndAwaitEventReturnsCorrelatedEvent() async throws {
         let transmitter = MockTransmitter()
         try await transmitter.start()
         defer { Task { try? await transmitter.stop() } }
@@ -340,24 +339,24 @@ final class StreamLifecycleTests: XCTestCase {
         // naming our stream once a verification request arrives.
         let state = "correlation-42"
         let verificationSET = try await makeSET(issuer: issuer, events: [
-            SSFEventTypes.verification: ["state": AnyCodable(state)]
+            SSFEventTypes.verification: ["state": .string(state)]
         ], streamID: "stream-1")
         transmitter.deliverOnVerify(verificationSET)
 
         // A poll loop must be running to actually receive the event.
         let poller = await receiver.startPolling(
             endpoint: pollEndpoint,
-            configuration: PollDeliveryConfiguration(pollInterval: 0.1),
+            configuration: PollDeliveryConfiguration(pollInterval: .milliseconds(100)),
             eventHandler: RecordingEventHandler()
         )
         defer { Task { await poller.stop() } }
 
-        let event = try await receiver.verifyStreamAndAwaitEvent(id: "stream-1", state: state, timeout: 10)
-        XCTAssertEqual(event.state, state)
-        XCTAssertEqual(transmitter.verifyCount, 1)
+        let event = try await receiver.verifyStreamAndAwaitEvent(id: "stream-1", state: state, timeout: .seconds(10))
+        #expect(event.state == state)
+        #expect(transmitter.verifyCount == 1)
     }
 
-    func testVerifyStreamAndAwaitEventIgnoresOtherStreamsEvent() async throws {
+    @Test func verifyStreamAndAwaitEventIgnoresOtherStreamsEvent() async throws {
         let transmitter = MockTransmitter()
         try await transmitter.start()
         defer { Task { try? await transmitter.stop() } }
@@ -370,27 +369,28 @@ final class StreamLifecycleTests: XCTestCase {
         // must not satisfy a wait on "stream-1".
         let state = "shared-state"
         transmitter.deliverOnVerify(try await makeSET(issuer: issuer, events: [
-            SSFEventTypes.verification: ["state": AnyCodable(state)]
+            SSFEventTypes.verification: ["state": .string(state)]
         ], streamID: "stream-2"))
 
         let poller = await receiver.startPolling(
             endpoint: pollEndpoint,
-            configuration: PollDeliveryConfiguration(pollInterval: 0.1),
+            configuration: PollDeliveryConfiguration(pollInterval: .milliseconds(100)),
             eventHandler: RecordingEventHandler()
         )
         defer { Task { await poller.stop() } }
 
         do {
-            _ = try await receiver.verifyStreamAndAwaitEvent(id: "stream-1", state: state, timeout: 1)
-            XCTFail("Expected timeout: the event named a different stream")
+            _ = try await receiver.verifyStreamAndAwaitEvent(id: "stream-1", state: state, timeout: .seconds(1))
+            Issue.record("Expected timeout: the event named a different stream")
         } catch let error as SSFError {
             guard case .verificationTimeout = error else {
-                return XCTFail("Expected .verificationTimeout, got \(error)")
+                Issue.record("Expected .verificationTimeout, got \(error)")
+                return
             }
         }
     }
 
-    func testVerifyStreamAndAwaitEventTimesOut() async throws {
+    @Test func verifyStreamAndAwaitEventTimesOut() async throws {
         let transmitter = MockTransmitter()
         try await transmitter.start()
         defer { Task { try? await transmitter.stop() } }
@@ -399,16 +399,17 @@ final class StreamLifecycleTests: XCTestCase {
 
         // No verification event is ever delivered, so the await must time out.
         do {
-            _ = try await receiver.verifyStreamAndAwaitEvent(id: "stream-1", state: "never", timeout: 0.5)
-            XCTFail("Expected a verification timeout")
+            _ = try await receiver.verifyStreamAndAwaitEvent(id: "stream-1", state: "never", timeout: .milliseconds(500))
+            Issue.record("Expected a verification timeout")
         } catch let error as SSFError {
             guard case .verificationTimeout = error else {
-                return XCTFail("Expected .verificationTimeout, got \(error)")
+                Issue.record("Expected .verificationTimeout, got \(error)")
+                return
             }
         }
     }
 
-    func testFailedVerifyDoesNotLeakSubscription() async throws {
+    @Test func failedVerifyDoesNotLeakSubscription() async throws {
         let transmitter = MockTransmitter()
         transmitter.omitVerificationEndpoint()  // discovery lacks verification_endpoint
         try await transmitter.start()
@@ -417,8 +418,8 @@ final class StreamLifecycleTests: XCTestCase {
         let receiver = makeReceiver(transmitter: transmitter)
 
         do {
-            _ = try await receiver.verifyStreamAndAwaitEvent(id: "stream-1", state: "x", timeout: 1)
-            XCTFail("Expected verifyStream to fail without a verification endpoint")
+            _ = try await receiver.verifyStreamAndAwaitEvent(id: "stream-1", state: "x", timeout: .seconds(1))
+            Issue.record("Expected verifyStream to fail without a verification endpoint")
         } catch {
             // Expected: the transmitter metadata has no verification_endpoint.
         }
@@ -427,12 +428,12 @@ final class StreamLifecycleTests: XCTestCase {
         // (Cleanup runs via onTermination on a hop, so allow a moment.)
         try await waitFor(timeout: 5) { await receiver.lifecycleSubscriberCount == 0 }
         let count = await receiver.lifecycleSubscriberCount
-        XCTAssertEqual(count, 0, "Failed verification left a lifecycle subscription registered")
+        #expect(count == 0, "Failed verification left a lifecycle subscription registered")
     }
 
     // MARK: - PollEventDelivery auto-reaction
 
-    func testPollDeliveryStopsOnStreamPaused() async throws {
+    @Test func pollDeliveryStopsOnStreamPaused() async throws {
         let transmitter = MockTransmitter()
         try await transmitter.start()
         defer { Task { try? await transmitter.stop() } }
@@ -443,12 +444,12 @@ final class StreamLifecycleTests: XCTestCase {
 
         // The first poll delivers a stream-updated(paused) event.
         transmitter.enqueue(try await makeSET(issuer: issuer, events: [
-            SSFEventTypes.streamUpdated: ["status": AnyCodable("paused"), "reason": AnyCodable("rate limit")]
+            SSFEventTypes.streamUpdated: ["status": .string("paused"), "reason": .string("rate limit")]
         ]))
 
         let poller = await receiver.startPolling(
             endpoint: pollEndpoint,
-            configuration: PollDeliveryConfiguration(pollInterval: 0.1),
+            configuration: PollDeliveryConfiguration(pollInterval: .milliseconds(100)),
             eventHandler: RecordingEventHandler()
         )
         defer { Task { await poller.stop() } }
@@ -458,17 +459,16 @@ final class StreamLifecycleTests: XCTestCase {
 
         let running = await poller.running
         let stoppedBy = await poller.stoppedByTransmitterStatus
-        XCTAssertFalse(running, "Poller should stop after a paused status")
-        XCTAssertEqual(stoppedBy, .paused)
+        #expect(!(running), "Poller should stop after a paused status")
+        #expect(stoppedBy == .paused)
 
         // The status SET must have been acknowledged before the poller stopped,
         // otherwise the transmitter would redeliver it and re-trigger the stop.
         let acks = transmitter.ackBodies
-        XCTAssertTrue(acks.contains { $0.contains("jti-0") },
-                      "Expected the stream-updated SET (jti-0) to be acked; acks=\(acks)")
+        #expect(acks.contains { $0.contains("jti-0") }, "Expected the stream-updated SET (jti-0) to be acked; acks=\(acks)")
     }
 
-    func testPollDeliveryKeepsRunningOnEnabledStatus() async throws {
+    @Test func pollDeliveryKeepsRunningOnEnabledStatus() async throws {
         let transmitter = MockTransmitter()
         try await transmitter.start()
         defer { Task { try? await transmitter.stop() } }
@@ -479,13 +479,13 @@ final class StreamLifecycleTests: XCTestCase {
 
         // An `enabled` stream-updated event must not stop the poller.
         transmitter.enqueue(try await makeSET(issuer: issuer, events: [
-            SSFEventTypes.streamUpdated: ["status": AnyCodable("enabled")]
+            SSFEventTypes.streamUpdated: ["status": .string("enabled")]
         ], streamID: "stream-1"))
 
         let handler = RecordingEventHandler()
         let poller = await receiver.startPolling(
             endpoint: pollEndpoint,
-            configuration: PollDeliveryConfiguration(pollInterval: 0.1),
+            configuration: PollDeliveryConfiguration(pollInterval: .milliseconds(100)),
             eventHandler: handler
         )
         defer { Task { await poller.stop() } }
@@ -496,11 +496,11 @@ final class StreamLifecycleTests: XCTestCase {
 
         let running = await poller.running
         let stoppedBy = await poller.stoppedByTransmitterStatus
-        XCTAssertTrue(running, "An enabled status must not stop the poller")
-        XCTAssertNil(stoppedBy)
+        #expect(running, "An enabled status must not stop the poller")
+        #expect(stoppedBy == nil)
     }
 
-    func testPollDeliveryDrainsMoreAvailableBeforeStopping() async throws {
+    @Test func pollDeliveryDrainsMoreAvailableBeforeStopping() async throws {
         let transmitter = MockTransmitter()
         try await transmitter.start()
         defer { Task { try? await transmitter.stop() } }
@@ -513,17 +513,17 @@ final class StreamLifecycleTests: XCTestCase {
         // is only in the next response. The poller must drain that before acting,
         // so the enabled clears the pending stop and it keeps running.
         transmitter.enqueueBatch([try await makeSET(issuer: issuer, events: [
-            SSFEventTypes.streamUpdated: ["status": AnyCodable("paused")]
+            SSFEventTypes.streamUpdated: ["status": .string("paused")]
         ], streamID: "stream-1")], more: true)
         transmitter.enqueueBatch([try await makeSET(issuer: issuer, events: [
-            SSFEventTypes.streamUpdated: ["status": AnyCodable("enabled")]
+            SSFEventTypes.streamUpdated: ["status": .string("enabled")]
         ], streamID: "stream-1")], more: false)
 
         let handler = RecordingEventHandler()
         let poller = await receiver.startPolling(
             endpoint: pollEndpoint,
             streamID: "stream-1",
-            configuration: PollDeliveryConfiguration(pollInterval: 0.1),
+            configuration: PollDeliveryConfiguration(pollInterval: .milliseconds(100)),
             eventHandler: handler
         )
         defer { Task { await poller.stop() } }
@@ -533,11 +533,11 @@ final class StreamLifecycleTests: XCTestCase {
         try await Task.sleep(nanoseconds: 300_000_000)
         let running = await poller.running
         let stoppedBy = await poller.stoppedByTransmitterStatus
-        XCTAssertTrue(running, "A follow-up enabled in the drained batch must keep the poller running")
-        XCTAssertNil(stoppedBy)
+        #expect(running, "A follow-up enabled in the drained batch must keep the poller running")
+        #expect(stoppedBy == nil)
     }
 
-    func testStatusStopDoesNotStopOnAckFailure() async throws {
+    @Test func statusStopDoesNotStopOnAckFailure() async throws {
         let transmitter = MockTransmitter()
         try await transmitter.start()
         defer { Task { try? await transmitter.stop() } }
@@ -549,31 +549,31 @@ final class StreamLifecycleTests: XCTestCase {
         // The paused SET is delivered, but the follow-up ack request fails.
         transmitter.failAcks()
         transmitter.enqueue(try await makeSET(issuer: issuer, events: [
-            SSFEventTypes.streamUpdated: ["status": AnyCodable("paused")]
+            SSFEventTypes.streamUpdated: ["status": .string("paused")]
         ]))
 
         let handler = RecordingEventHandler()
         let poller = await receiver.startPolling(
             endpoint: pollEndpoint,
-            configuration: PollDeliveryConfiguration(pollInterval: 0.1),
+            configuration: PollDeliveryConfiguration(pollInterval: .milliseconds(100)),
             eventHandler: handler
         )
         defer { Task { await poller.stop() } }
 
         // The ack failure must be reported to the handler, not swallowed...
         try await waitFor(timeout: 5) { handler.errors.isEmpty == false }
-        XCTAssertFalse(handler.errors.isEmpty, "Ack failure should be reported")
+        #expect(!(handler.errors.isEmpty), "Ack failure should be reported")
 
         // ...and the poller must NOT publish a stopped state on an unacked SET:
         // a stop would let a restart redeliver the same SET and stop again.
         try await Task.sleep(nanoseconds: 300_000_000)
         let stoppedBy = await poller.stoppedByTransmitterStatus
         let running = await poller.running
-        XCTAssertNil(stoppedBy, "Must not stop on a status SET whose ack failed")
-        XCTAssertTrue(running, "Poller should keep running (retrying) after an ack failure")
+        #expect(stoppedBy == nil, "Must not stop on a status SET whose ack failed")
+        #expect(running, "Poller should keep running (retrying) after an ack failure")
     }
 
-    func testRestartAfterStatusStopResumesCleanly() async throws {
+    @Test func restartAfterStatusStopResumesCleanly() async throws {
         let transmitter = MockTransmitter()
         try await transmitter.start()
         defer { Task { try? await transmitter.stop() } }
@@ -584,12 +584,12 @@ final class StreamLifecycleTests: XCTestCase {
 
         // First run: a paused status stops the poller.
         transmitter.enqueue(try await makeSET(issuer: issuer, events: [
-            SSFEventTypes.streamUpdated: ["status": AnyCodable("paused")]
+            SSFEventTypes.streamUpdated: ["status": .string("paused")]
         ]))
         let handler = RecordingEventHandler()
         let poller = await receiver.startPolling(
             endpoint: pollEndpoint,
-            configuration: PollDeliveryConfiguration(pollInterval: 0.1),
+            configuration: PollDeliveryConfiguration(pollInterval: .milliseconds(100)),
             eventHandler: handler
         )
         defer { Task { await poller.stop() } }
@@ -606,11 +606,11 @@ final class StreamLifecycleTests: XCTestCase {
 
         let running = await poller.running
         let stoppedBy = await poller.stoppedByTransmitterStatus
-        XCTAssertTrue(running, "Poller should be running again after restart")
-        XCTAssertNil(stoppedBy, "Restart should clear the stopped status")
+        #expect(running, "Poller should be running again after restart")
+        #expect(stoppedBy == nil, "Restart should clear the stopped status")
     }
 
-    func testPollDeliveryStopsOnStreamDisabled() async throws {
+    @Test func pollDeliveryStopsOnStreamDisabled() async throws {
         let transmitter = MockTransmitter()
         try await transmitter.start()
         defer { Task { try? await transmitter.stop() } }
@@ -620,22 +620,22 @@ final class StreamLifecycleTests: XCTestCase {
         let pollEndpoint = issuer.appendingPathComponent("poll")
 
         transmitter.enqueue(try await makeSET(issuer: issuer, events: [
-            SSFEventTypes.streamUpdated: ["status": AnyCodable("disabled")]
+            SSFEventTypes.streamUpdated: ["status": .string("disabled")]
         ]))
 
         let poller = await receiver.startPolling(
             endpoint: pollEndpoint,
-            configuration: PollDeliveryConfiguration(pollInterval: 0.1),
+            configuration: PollDeliveryConfiguration(pollInterval: .milliseconds(100)),
             eventHandler: RecordingEventHandler()
         )
         defer { Task { await poller.stop() } }
 
         try await waitFor(timeout: 5) { await !poller.running }
         let stoppedBy = await poller.stoppedByTransmitterStatus
-        XCTAssertEqual(stoppedBy, .disabled)
+        #expect(stoppedBy == .disabled)
     }
 
-    func testPollDeliveryIgnoresOtherStreamsStatus() async throws {
+    @Test func pollDeliveryIgnoresOtherStreamsStatus() async throws {
         let transmitter = MockTransmitter()
         try await transmitter.start()
         defer { Task { try? await transmitter.stop() } }
@@ -647,14 +647,14 @@ final class StreamLifecycleTests: XCTestCase {
         // A disabled update naming a DIFFERENT stream on the same endpoint must
         // not stop this poller.
         transmitter.enqueue(try await makeSET(issuer: issuer, events: [
-            SSFEventTypes.streamUpdated: ["status": AnyCodable("disabled")]
+            SSFEventTypes.streamUpdated: ["status": .string("disabled")]
         ], streamID: "stream-2"))
 
         let handler = RecordingEventHandler()
         let poller = await receiver.startPolling(
             endpoint: pollEndpoint,
             streamID: "stream-1",
-            configuration: PollDeliveryConfiguration(pollInterval: 0.1),
+            configuration: PollDeliveryConfiguration(pollInterval: .milliseconds(100)),
             eventHandler: handler
         )
         defer { Task { await poller.stop() } }
@@ -664,11 +664,11 @@ final class StreamLifecycleTests: XCTestCase {
         try await Task.sleep(nanoseconds: 300_000_000)
         let running = await poller.running
         let stoppedBy = await poller.stoppedByTransmitterStatus
-        XCTAssertTrue(running, "A status for another stream must not stop this poller")
-        XCTAssertNil(stoppedBy)
+        #expect(running, "A status for another stream must not stop this poller")
+        #expect(stoppedBy == nil)
     }
 
-    func testPollDeliveryIgnoresStatusWithoutStreamIDWhenStreamKnown() async throws {
+    @Test func pollDeliveryIgnoresStatusWithoutStreamIDWhenStreamKnown() async throws {
         let transmitter = MockTransmitter()
         try await transmitter.start()
         defer { Task { try? await transmitter.stop() } }
@@ -680,14 +680,14 @@ final class StreamLifecycleTests: XCTestCase {
         // A disabled update with no opaque sub_id is invalid for stream-updated;
         // a poller that knows its stream id must not let it stop it.
         transmitter.enqueue(try await makeSET(issuer: issuer, events: [
-            SSFEventTypes.streamUpdated: ["status": AnyCodable("disabled")]
+            SSFEventTypes.streamUpdated: ["status": .string("disabled")]
         ]))  // no streamID
 
         let handler = RecordingEventHandler()
         let poller = await receiver.startPolling(
             endpoint: pollEndpoint,
             streamID: "stream-1",
-            configuration: PollDeliveryConfiguration(pollInterval: 0.1),
+            configuration: PollDeliveryConfiguration(pollInterval: .milliseconds(100)),
             eventHandler: handler
         )
         defer { Task { await poller.stop() } }
@@ -696,11 +696,11 @@ final class StreamLifecycleTests: XCTestCase {
         try await Task.sleep(nanoseconds: 300_000_000)
         let running = await poller.running
         let stoppedBy = await poller.stoppedByTransmitterStatus
-        XCTAssertTrue(running, "A status SET without a stream sub_id must not stop a stream-aware poller")
-        XCTAssertNil(stoppedBy)
+        #expect(running, "A status SET without a stream sub_id must not stop a stream-aware poller")
+        #expect(stoppedBy == nil)
     }
 
-    func testPollDeliveryIgnoresStatusWhenReactionDisabled() async throws {
+    @Test func pollDeliveryIgnoresStatusWhenReactionDisabled() async throws {
         let transmitter = MockTransmitter()
         try await transmitter.start()
         defer { Task { try? await transmitter.stop() } }
@@ -710,12 +710,12 @@ final class StreamLifecycleTests: XCTestCase {
         let pollEndpoint = issuer.appendingPathComponent("poll")
 
         transmitter.enqueue(try await makeSET(issuer: issuer, events: [
-            SSFEventTypes.streamUpdated: ["status": AnyCodable("disabled")]
+            SSFEventTypes.streamUpdated: ["status": .string("disabled")]
         ]))
 
         let poller = await receiver.startPolling(
             endpoint: pollEndpoint,
-            configuration: PollDeliveryConfiguration(pollInterval: 0.1, reactToStreamStatus: false),
+            configuration: PollDeliveryConfiguration(pollInterval: .milliseconds(100), reactToStreamStatus: false),
             eventHandler: RecordingEventHandler()
         )
         defer { Task { await poller.stop() } }
@@ -724,8 +724,8 @@ final class StreamLifecycleTests: XCTestCase {
         try await Task.sleep(nanoseconds: 500_000_000)
         let running = await poller.running
         let stoppedBy = await poller.stoppedByTransmitterStatus
-        XCTAssertTrue(running, "Poller must keep running when reactToStreamStatus is false")
-        XCTAssertNil(stoppedBy)
+        #expect(running, "Poller must keep running when reactToStreamStatus is false")
+        #expect(stoppedBy == nil)
     }
 
     // MARK: - Helpers
@@ -737,6 +737,6 @@ final class StreamLifecycleTests: XCTestCase {
             if await condition() { return }
             try await Task.sleep(nanoseconds: 50_000_000)
         }
-        XCTFail("Condition not met within \(timeout)s")
+        Issue.record("Condition not met within \(timeout)s")
     }
 }

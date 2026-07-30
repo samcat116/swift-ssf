@@ -1,4 +1,4 @@
-import XCTest
+import Testing
 @testable import SwiftSSF
 import Foundation
 import AsyncHTTPClient
@@ -41,7 +41,9 @@ final class HangingPollServer {
 }
 
 /// Reads the request to completion but deliberately never responds.
-private final class HangingHandler: ChannelInboundHandler {
+/// `@unchecked Sendable` for the usual NIO reason: handler callbacks are
+/// confined to the channel's event loop.
+private final class HangingHandler: ChannelInboundHandler, @unchecked Sendable {
     typealias InboundIn = HTTPServerRequestPart
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
@@ -50,7 +52,7 @@ private final class HangingHandler: ChannelInboundHandler {
     }
 }
 
-final class PollDeliveryTests: XCTestCase {
+@Suite struct PollDeliveryTests {
     private let transmitterURL = URL(string: "https://transmitter.example.com")!
 
     private func makeReceiver() -> SSFReceiver {
@@ -62,7 +64,7 @@ final class PollDeliveryTests: XCTestCase {
 
     /// A long-poll request whose client timeout elapses surfaces as the
     /// distinct `connectionTimeout` case, not a generic network error.
-    func testLongPollTimeoutSurfacesAsConnectionTimeout() async throws {
+    @Test func longPollTimeoutSurfacesAsConnectionTimeout() async throws {
         let server = HangingPollServer()
         try await server.start()
 
@@ -77,10 +79,10 @@ final class PollDeliveryTests: XCTestCase {
                 timeout: .milliseconds(300),
                 handler: handler
             )
-            XCTFail("Expected the long poll to time out")
+            Issue.record("Expected the long poll to time out")
         } catch let error as SSFError {
             if case .connectionTimeout = error {} else {
-                XCTFail("Expected .connectionTimeout, got \(error)")
+                Issue.record("Expected .connectionTimeout, got \(error)")
             }
         }
 
@@ -91,7 +93,7 @@ final class PollDeliveryTests: XCTestCase {
     /// While long polling, repeated request timeouts are treated as empty
     /// polls: no error reaches the handler and the consecutive-error count
     /// used for backoff/stop stays at zero.
-    func testPollLoopTreatsLongPollTimeoutAsEmptyPoll() async throws {
+    @Test func pollLoopTreatsLongPollTimeoutAsEmptyPoll() async throws {
         let server = HangingPollServer()
         try await server.start()
 
@@ -104,7 +106,7 @@ final class PollDeliveryTests: XCTestCase {
             endpoint: endpoint,
             configuration: PollDeliveryConfiguration(
                 returnImmediately: false,
-                longPollTimeout: 0.3,
+                longPollTimeout: .milliseconds(300),
                 maxConsecutiveErrors: 2,
                 continueOnError: false
             ),
@@ -116,16 +118,16 @@ final class PollDeliveryTests: XCTestCase {
         // Long enough for several 300ms timeouts to elapse. If timeouts were
         // treated as errors, maxConsecutiveErrors (2) with continueOnError
         // false would have stopped the loop by now.
-        try await Task.sleep(nanoseconds: 1_200_000_000)
+        try await Task.sleep(for: .milliseconds(1200))
 
         let running = await delivery.running
         let errorCount = await delivery.errorCount
 
         await delivery.stop()
 
-        XCTAssertTrue(running, "Poll loop should still be running after long-poll timeouts")
-        XCTAssertEqual(errorCount, 0, "Long-poll timeouts must not count as errors")
-        XCTAssertTrue(handler.errors.isEmpty, "No error should be reported to the handler on a long-poll timeout")
+        #expect(running, "Poll loop should still be running after long-poll timeouts")
+        #expect(errorCount == 0, "Long-poll timeouts must not count as errors")
+        #expect(handler.errors.isEmpty, "No error should be reported to the handler on a long-poll timeout")
 
         try await receiver.shutdown()
         try await server.stop()
