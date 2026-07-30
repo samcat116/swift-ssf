@@ -1,12 +1,12 @@
-import XCTest
+import Testing
 @testable import SwiftSSF
 import Foundation
 
-final class SecurityEventTokenTests: XCTestCase {
+@Suite struct SecurityEventTokenTests {
 
-    func testSecurityEventTokenCreation() throws {
+    @Test func securityEventTokenCreation() throws {
         let issuer = URL(string: "https://transmitter.example.com")!
-        let events: [String: [String: AnyCodable]] = [:]
+        let events: [String: [String: JSONValue]] = [:]
 
         let payload = SecurityEventPayload(
             iss: issuer,
@@ -24,38 +24,38 @@ final class SecurityEventTokenTests: XCTestCase {
             rawToken: "test.jwt.token"
         )
 
-        XCTAssertEqual(token.header.alg, "ES256")
-        XCTAssertEqual(token.payload.iss, issuer)
-        XCTAssertEqual(token.payload.jti, "test-jti-123")
-        XCTAssertEqual(token.rawToken, "test.jwt.token")
+        #expect(token.header.alg == "ES256")
+        #expect(token.payload.iss == issuer)
+        #expect(token.payload.jti == "test-jti-123")
+        #expect(token.rawToken == "test.jwt.token")
     }
 
     // MARK: - Subject identifiers (RFC 9493)
 
-    func testEmailSubjectIdentifierRoundTrip() throws {
+    @Test func emailSubjectIdentifierRoundTrip() throws {
         let subject = SubjectIdentifier.email("user@example.com")
 
         let data = try JSONEncoder().encode(subject)
         let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-        XCTAssertEqual(json?["format"] as? String, "email")
-        XCTAssertEqual(json?["email"] as? String, "user@example.com")
+        #expect(json?["format"] as? String == "email")
+        #expect(json?["email"] as? String == "user@example.com")
 
         let decoded = try JSONDecoder().decode(SubjectIdentifier.self, from: data)
-        XCTAssertEqual(decoded.format, "email")
-        XCTAssertEqual(decoded.string("email"), "user@example.com")
+        #expect(decoded.format == "email")
+        #expect(decoded.string("email") == "user@example.com")
     }
 
-    func testIssSubSubjectIdentifier() throws {
+    @Test func issSubSubjectIdentifier() throws {
         let subject = SubjectIdentifier.issSub(iss: "https://idp.example.com", sub: "user-42")
 
         let data = try JSONEncoder().encode(subject)
         let decoded = try JSONDecoder().decode(SubjectIdentifier.self, from: data)
-        XCTAssertEqual(decoded.format, "iss_sub")
-        XCTAssertEqual(decoded.string("iss"), "https://idp.example.com")
-        XCTAssertEqual(decoded.string("sub"), "user-42")
+        #expect(decoded.format == "iss_sub")
+        #expect(decoded.string("iss") == "https://idp.example.com")
+        #expect(decoded.string("sub") == "user-42")
     }
 
-    func testComplexSubjectDecoding() throws {
+    @Test func complexSubjectDecoding() throws {
         // CAEP transmitters commonly identify both the session and the user
         let json = """
         {
@@ -66,18 +66,18 @@ final class SecurityEventTokenTests: XCTestCase {
         """
 
         let subject = try JSONDecoder().decode(SubjectIdentifier.self, from: Data(json.utf8))
-        XCTAssertEqual(subject.format, "complex")
+        #expect(subject.format == "complex")
 
         let user = subject.subject("user")
-        XCTAssertEqual(user?.format, "email")
-        XCTAssertEqual(user?.string("email"), "user@example.com")
+        #expect(user?.format == "email")
+        #expect(user?.string("email") == "user@example.com")
 
         let session = subject.subject("session")
-        XCTAssertEqual(session?.format, "opaque")
-        XCTAssertEqual(session?.string("id"), "session-123")
+        #expect(session?.format == "opaque")
+        #expect(session?.string("id") == "session-123")
     }
 
-    func testComplexSubjectConstructionRoundTrip() throws {
+    @Test func complexSubjectConstructionRoundTrip() throws {
         let subject = SubjectIdentifier.complex(
             user: .email("user@example.com"),
             session: .opaque(id: "session-123")
@@ -86,14 +86,14 @@ final class SecurityEventTokenTests: XCTestCase {
         let data = try JSONEncoder().encode(subject)
         let decoded = try JSONDecoder().decode(SubjectIdentifier.self, from: data)
 
-        XCTAssertEqual(decoded.format, "complex")
-        XCTAssertEqual(decoded.subject("user")?.string("email"), "user@example.com")
-        XCTAssertEqual(decoded.subject("session")?.string("id"), "session-123")
+        #expect(decoded.format == "complex")
+        #expect(decoded.subject("user")?.string("email") == "user@example.com")
+        #expect(decoded.subject("session")?.string("id") == "session-123")
     }
 
     // MARK: - Typed event access
 
-    func testTypedEventDecoding() throws {
+    @Test func typedEventDecoding() throws {
         let json = """
         {
             "iss": "https://transmitter.example.com",
@@ -114,18 +114,18 @@ final class SecurityEventTokenTests: XCTestCase {
         """
 
         let payload = try JSONDecoder().decode(SecurityEventPayload.self, from: Data(json.utf8))
-        XCTAssertEqual(payload.eventTypes, [CAEPEventTypes.credentialChange])
+        #expect(payload.eventTypes == [CAEPEventTypes.credentialChange])
 
         let event = try payload.event(CAEPEventTypes.credentialChange, as: CredentialChangeEvent.self)
-        XCTAssertEqual(event?.credential_type, "fido2-roaming")
-        XCTAssertEqual(event?.change_type, "create")
-        XCTAssertEqual(event?.event_timestamp, 1615304991)
+        #expect(event?.credential_type == "fido2-roaming")
+        #expect(event?.change_type == "create")
+        #expect(event?.event_timestamp == 1615304991)
 
         // Absent event types return nil rather than throwing
-        XCTAssertNil(try payload.event(CAEPEventTypes.sessionRevoked, as: SessionRevokedEvent.self))
+        #expect(try payload.event(CAEPEventTypes.sessionRevoked, as: SessionRevokedEvent.self) == nil)
     }
 
-    func testVerificationEventDecoding() throws {
+    @Test func verificationEventDecoding() throws {
         let json = """
         {
             "iss": "https://transmitter.example.com",
@@ -141,32 +141,78 @@ final class SecurityEventTokenTests: XCTestCase {
 
         let payload = try JSONDecoder().decode(SecurityEventPayload.self, from: Data(json.utf8))
         let event = try payload.event(SSFEventTypes.verification, as: VerificationEvent.self)
-        XCTAssertEqual(event?.state, "correlate-me")
+        #expect(event?.state == "correlate-me")
     }
 
-    // MARK: - AnyCodable
+    // MARK: - JSONValue
 
-    func testAnyCodableEncoding() throws {
-        let stringValue = AnyCodable("test")
-        let intValue = AnyCodable(42)
-        let boolValue = AnyCodable(true)
-
+    @Test func jSONValueScalarRoundTrip() throws {
         let encoder = JSONEncoder()
         let decoder = JSONDecoder()
 
-        // Test string
-        let stringData = try encoder.encode(stringValue)
-        let decodedString = try decoder.decode(AnyCodable.self, from: stringData)
-        XCTAssertEqual(decodedString.value as? String, "test")
+        for value in [JSONValue.string("test"), .int(42), .bool(true), .double(1.5), .null] {
+            let data = try encoder.encode(value)
+            #expect(try decoder.decode(JSONValue.self, from: data) == value)
+        }
+    }
 
-        // Test int
-        let intData = try encoder.encode(intValue)
-        let decodedInt = try decoder.decode(AnyCodable.self, from: intData)
-        XCTAssertEqual(decodedInt.value as? Int, 42)
+    /// A JSON `null` anywhere in an event payload previously failed the whole
+    /// SET, so a conformant transmitter sending `"reason_admin": null` had
+    /// every one of its events rejected.
+    @Test func jSONValueDecodesNull() throws {
+        let json = #"{"reason_admin": null, "credential_type": "password"}"#
+        let decoded = try JSONDecoder().decode([String: JSONValue].self, from: Data(json.utf8))
 
-        // Test bool
-        let boolData = try encoder.encode(boolValue)
-        let decodedBool = try decoder.decode(AnyCodable.self, from: boolData)
-        XCTAssertEqual(decodedBool.value as? Bool, true)
+        #expect(decoded["reason_admin"] == .null)
+        #expect(decoded["reason_admin"]?.isNull == true)
+        #expect(decoded["credential_type"]?.stringValue == "password")
+    }
+
+    @Test func jSONValueDecodesNestedNull() throws {
+        let json = #"{"outer": {"inner": [1, null, "x"]}}"#
+        let decoded = try JSONDecoder().decode(JSONValue.self, from: Data(json.utf8))
+
+        #expect(decoded["outer"]?["inner"]?[1] == .null)
+        #expect(decoded["outer"]?["inner"]?[2]?.stringValue == "x")
+    }
+
+    /// 64-bit values must survive; these previously threw at encode time
+    /// because the encoder only handled a fixed handful of types.
+    @Test func jSONValueEncodesWideIntegersAndCollections() throws {
+        let value = JSONValue.object([
+            "event_timestamp": .int(1_700_000_000),
+            "big": .int(Int64.max),
+            "tags": .array([.string("a"), .string("b")]),
+        ])
+
+        let data = try JSONEncoder().encode(value)
+        let round = try JSONDecoder().decode(JSONValue.self, from: data)
+
+        #expect(round["big"]?.int64Value == Int64.max)
+        #expect(round["event_timestamp"]?.int64Value == 1_700_000_000)
+        #expect(round["tags"]?.arrayValue?.count == 2)
+        #expect(round == value)
+    }
+
+    /// Subject identifiers are decoded and re-encoded when sent to the
+    /// add/remove-subject endpoints, so their members must survive intact.
+    @Test func subjectIdentifierRoundTripPreservesMembers() throws {
+        let json = #"{"format":"complex","user":{"format":"email","email":"u@example.com"},"seq":7}"#
+        let subject = try JSONDecoder().decode(SubjectIdentifier.self, from: Data(json.utf8))
+
+        #expect(subject.subject("user")?.string("email") == "u@example.com")
+        #expect(subject.members["seq"]?.int64Value == 7)
+
+        let reencoded = try JSONEncoder().encode(subject)
+        let round = try JSONDecoder().decode(SubjectIdentifier.self, from: reencoded)
+        #expect(round.format == "complex")
+        #expect(round.members["seq"]?.int64Value == 7)
+        #expect(round.subject("user")?.string("email") == "u@example.com")
+    }
+
+    @Test func jSONValueRejectsMalformedJSON() {
+        #expect(throws: (any Error).self) {
+            try JSONDecoder().decode(JSONValue.self, from: Data("{".utf8))
+        }
     }
 }

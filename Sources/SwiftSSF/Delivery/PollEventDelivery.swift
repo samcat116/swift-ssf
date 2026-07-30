@@ -4,11 +4,11 @@ import Logging
 
 /// Configuration for poll-based event delivery (RFC 8936)
 public struct PollDeliveryConfiguration: Sendable {
-    /// Polling interval in seconds between immediate polls. Skipped while the
-    /// transmitter reports more events available, and skipped entirely while
-    /// long polling (`returnImmediately == false`), where the transmitter
-    /// itself paces delivery by holding the connection open.
-    public let pollInterval: TimeInterval
+    /// Interval between immediate polls. Skipped while the transmitter reports
+    /// more events available, and skipped entirely while long polling
+    /// (`returnImmediately == false`), where the transmitter itself paces
+    /// delivery by holding the connection open.
+    public let pollInterval: Duration
 
     /// Maximum number of events to fetch per poll
     public let maxEventsPerPoll: Int
@@ -19,11 +19,11 @@ public struct PollDeliveryConfiguration: Sendable {
     /// request and treats a timeout as an empty poll rather than an error.
     public let returnImmediately: Bool
 
-    /// HTTP request timeout, in seconds, used for long-poll requests
+    /// HTTP request timeout used for long-poll requests
     /// (`returnImmediately == false`). It should comfortably exceed the
     /// transmitter's hold time so the client doesn't abort a connection the
     /// transmitter is legitimately holding open. Ignored for immediate polls.
-    public let longPollTimeout: TimeInterval
+    public let longPollTimeout: Duration
 
     /// Maximum number of poll errors before stopping
     public let maxConsecutiveErrors: Int
@@ -40,24 +40,36 @@ public struct PollDeliveryConfiguration: Sendable {
     /// `true`.
     public let reactToStreamStatus: Bool
 
+    /// Random proportion by which each backoff delay is varied, in `0...1`.
+    ///
+    /// Without jitter, every poller that fails against the same transmitter
+    /// retries in lockstep and the recovering transmitter is hit by a
+    /// synchronized thundering herd. `0` disables it.
+    public let backoffJitter: Double
+
+    /// A negative interval is meaningless as a delay, so it is replaced with
+    /// the default rather than trusted. `Duration` rules out the NaN and
+    /// infinity cases entirely.
     public init(
-        pollInterval: TimeInterval = 30.0,
+        pollInterval: Duration = .seconds(30),
         maxEventsPerPoll: Int = 100,
         returnImmediately: Bool = true,
-        longPollTimeout: TimeInterval = 300.0,
+        longPollTimeout: Duration = .seconds(300),
         maxConsecutiveErrors: Int = 5,
-        errorBackoffStrategy: BackoffStrategy = .exponential(base: 2.0, maxDelay: 300.0, multiplier: 1.0),
+        errorBackoffStrategy: BackoffStrategy = .exponential(base: 2.0, maxDelay: .seconds(300), multiplier: 1.0),
         continueOnError: Bool = true,
-        reactToStreamStatus: Bool = true
+        reactToStreamStatus: Bool = true,
+        backoffJitter: Double = 0.2
     ) {
-        self.pollInterval = pollInterval
-        self.maxEventsPerPoll = maxEventsPerPoll
+        self.pollInterval = Duration.validated(pollInterval, fallback: .seconds(30))
+        self.maxEventsPerPoll = max(1, maxEventsPerPoll)
         self.returnImmediately = returnImmediately
-        self.longPollTimeout = longPollTimeout
-        self.maxConsecutiveErrors = maxConsecutiveErrors
+        self.longPollTimeout = Duration.validated(longPollTimeout, fallback: .seconds(300))
+        self.maxConsecutiveErrors = max(1, maxConsecutiveErrors)
         self.errorBackoffStrategy = errorBackoffStrategy
         self.continueOnError = continueOnError
         self.reactToStreamStatus = reactToStreamStatus
+        self.backoffJitter = backoffJitter.isFinite ? min(max(backoffJitter, 0), 1) : 0
     }
 }
 
@@ -67,27 +79,32 @@ public enum BackoffStrategy: Sendable {
     case none
 
     /// Fixed delay between retries
-    case fixed(delay: TimeInterval)
+    case fixed(delay: Duration)
 
     /// Exponential backoff
-    case exponential(base: Double, maxDelay: TimeInterval, multiplier: Double)
+    case exponential(base: Double, maxDelay: Duration, multiplier: Double)
 
     /// Linear backoff
-    case linear(increment: TimeInterval, maxDelay: TimeInterval)
+    case linear(increment: Duration, maxDelay: Duration)
 
-    /// Calculate delay for given attempt number
-    func delay(for attempt: Int) -> TimeInterval {
+    /// Calculate delay for given attempt number.
+    ///
+    /// The exponential and linear cases compute in `Double` because that is
+    /// where `pow` lives, and `pow` overflows to infinity for large attempt
+    /// counts — `clampedSeconds` maps that to a bounded duration instead of
+    /// letting it reach `Duration.seconds(_:)`, which would trap.
+    func delay(for attempt: Int) -> Duration {
         switch self {
         case .none:
-            return 0
+            return .zero
         case .fixed(let delay):
-            return delay
+            return max(.zero, delay)
         case .exponential(let base, let maxDelay, let multiplier):
-            let delay = multiplier * pow(base, Double(attempt))
-            return min(delay, maxDelay)
+            let seconds = multiplier * pow(base, Double(attempt))
+            return min(.clampedSeconds(seconds), max(.zero, maxDelay))
         case .linear(let increment, let maxDelay):
-            let delay = increment * Double(attempt)
-            return min(delay, maxDelay)
+            let seconds = increment.totalSeconds * Double(attempt)
+            return min(.clampedSeconds(seconds), max(.zero, maxDelay))
         }
     }
 }
@@ -238,10 +255,17 @@ public actor PollEventDelivery {
 
     // MARK: - Private Methods
 
+    /// Spread a backoff delay by the configured jitter fraction.
+    private func jittered(_ delay: Duration) -> Duration {
+        let jitter = configuration.backoffJitter
+        guard jitter > 0, delay > .zero else { return delay }
+        return delay.scaled(by: Double.random(in: (1 - jitter)...(1 + jitter)))
+    }
+
     private func runPollingLoop(generation: Int) async {
         let isLongPolling = !configuration.returnImmediately
-        let requestTimeout: TimeAmount = isLongPolling
-            ? .milliseconds(Int64(configuration.longPollTimeout * 1000))
+        let requestTimeout: Duration = isLongPolling
+            ? configuration.longPollTimeout
             : SSFHTTPClient.defaultTimeout
 
         while self.generation == generation && !Task.isCancelled {
@@ -287,7 +311,7 @@ public actor PollEventDelivery {
                 }
 
                 // Wait for next poll interval
-                try await Task.sleep(nanoseconds: UInt64(configuration.pollInterval * 1_000_000_000))
+                try await Task.sleep(for: configuration.pollInterval)
 
             } catch is CancellationError {
                 break
@@ -339,11 +363,13 @@ public actor PollEventDelivery {
                     }
                 }
 
-                // Apply backoff strategy
-                let backoffDelay = configuration.errorBackoffStrategy.delay(for: consecutiveErrors)
-                if backoffDelay > 0 {
-                    logger.debug("Applying backoff delay of \(backoffDelay) seconds")
-                    try? await Task.sleep(nanoseconds: UInt64(backoffDelay * 1_000_000_000))
+                // Apply backoff strategy, spread by jitter so concurrent
+                // pollers don't retry against a recovering transmitter in
+                // lockstep.
+                let backoffDelay = jittered(configuration.errorBackoffStrategy.delay(for: consecutiveErrors))
+                if backoffDelay > .zero {
+                    logger.debug("Applying backoff delay of \(backoffDelay)")
+                    try? await Task.sleep(for: backoffDelay)
                 }
             }
         }

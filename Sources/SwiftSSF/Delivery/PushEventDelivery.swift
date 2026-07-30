@@ -2,6 +2,7 @@ import Foundation
 import NIO
 import NIOHTTP1
 import NIOFoundationCompat
+import Synchronization
 import Logging
 
 /// Configuration for push-based event delivery server (RFC 8935)
@@ -18,28 +19,64 @@ public struct PushDeliveryConfiguration: Sendable {
     /// Maximum request body size in bytes
     public let maxBodySize: Int
 
-    /// Request timeout in seconds
-    public let requestTimeout: TimeInterval
+    /// Request timeout
+    public let requestTimeout: Duration
 
     /// Expected Authorization header value. When set, requests whose
     /// Authorization header doesn't match are rejected with 401.
     /// RFC 8935 strongly recommends authenticating transmitters.
     public let expectedAuthHeader: String?
 
+    /// Maximum number of SETs being validated and handled at once.
+    ///
+    /// Each delivery starts an async task for signature verification and
+    /// handler dispatch. Without a ceiling, a flood of concurrent deliveries
+    /// spawns unbounded tasks and the memory they retain. Requests over the
+    /// limit are refused with 503 so the transmitter retries.
+    public let maxConcurrentRequests: Int
+
     public init(
         port: Int = 8080,
         host: String = "0.0.0.0",
         webhookPath: String = "/ssf/events",
         maxBodySize: Int = 1024 * 1024, // 1MB
-        requestTimeout: TimeInterval = 30.0,
-        expectedAuthHeader: String? = nil
+        requestTimeout: Duration = .seconds(30),
+        expectedAuthHeader: String? = nil,
+        maxConcurrentRequests: Int = 64
     ) {
         self.port = port
         self.host = host
         self.webhookPath = webhookPath
-        self.maxBodySize = maxBodySize
-        self.requestTimeout = requestTimeout
+        self.maxBodySize = max(1, maxBodySize)
+        self.requestTimeout = Duration.validated(requestTimeout, fallback: .seconds(30))
         self.expectedAuthHeader = expectedAuthHeader
+        self.maxConcurrentRequests = max(1, maxConcurrentRequests)
+    }
+}
+
+/// Bounds how many SETs are processed concurrently across all connections.
+///
+/// Uses the standard library's `Mutex`, which is non-allocating and whose
+/// scoped `withLock` makes it impossible to hold the lock across an `await`.
+final class InFlightLimiter: Sendable {
+    private let inFlight = Mutex(0)
+    private let limit: Int
+
+    init(limit: Int) {
+        self.limit = limit
+    }
+
+    /// Reserve a slot, or return `false` when already at capacity.
+    func acquire() -> Bool {
+        inFlight.withLock { count in
+            guard count < limit else { return false }
+            count += 1
+            return true
+        }
+    }
+
+    func release() {
+        inFlight.withLock { $0 -= 1 }
     }
 }
 
@@ -50,6 +87,7 @@ public actor PushEventDelivery {
     private let configuration: PushDeliveryConfiguration
     private let eventHandler: SSFEventHandler
     private let logger = Logger(label: "SwiftSSF.PushEventDelivery")
+    private let limiter: InFlightLimiter
 
     private let eventLoopGroup: EventLoopGroup
     /// Set when this instance created the group and must shut it down
@@ -65,6 +103,7 @@ public actor PushEventDelivery {
         self.receiver = receiver
         self.configuration = configuration
         self.eventHandler = eventHandler
+        self.limiter = InFlightLimiter(limit: configuration.maxConcurrentRequests)
         if let eventLoopGroup = eventLoopGroup {
             self.eventLoopGroup = eventLoopGroup
             self.ownedEventLoopGroup = nil
@@ -76,6 +115,8 @@ public actor PushEventDelivery {
     }
 
     deinit {
+        // Backstop only. Callers should use `shutdown()`; an owned group holds
+        // one thread per core, and this path cannot report failures.
         ownedEventLoopGroup?.shutdownGracefully { _ in }
     }
 
@@ -91,6 +132,7 @@ public actor PushEventDelivery {
         let receiver = self.receiver
         let configuration = self.configuration
         let eventHandler = self.eventHandler
+        let limiter = self.limiter
 
         let bootstrap = ServerBootstrap(group: eventLoopGroup)
             .serverChannelOption(ChannelOptions.backlog, value: 256)
@@ -101,7 +143,8 @@ public actor PushEventDelivery {
                         SSFWebhookHandler(
                             receiver: receiver,
                             configuration: configuration,
-                            eventHandler: eventHandler
+                            eventHandler: eventHandler,
+                            limiter: limiter
                         )
                     )
                 }
@@ -118,7 +161,8 @@ public actor PushEventDelivery {
         }
     }
 
-    /// Stop the push delivery server
+    /// Stop accepting connections. The event loop group stays alive so the
+    /// server can be started again; use ``shutdown()`` to release it.
     public func stop() async throws {
         guard let channel = serverChannel else {
             logger.warning("Push delivery server is not running")
@@ -133,6 +177,17 @@ public actor PushEventDelivery {
         logger.info("Push delivery server stopped")
     }
 
+    /// Stop the server and release the event loop group this instance created.
+    ///
+    /// An injected group belongs to the caller and is left running. After this
+    /// returns, the instance cannot be restarted.
+    public func shutdown() async throws {
+        try? await stop()
+        if let group = ownedEventLoopGroup {
+            try await group.shutdownGracefully()
+        }
+    }
+
     /// Get the server's listening address
     public var localAddress: SocketAddress? {
         return serverChannel?.localAddress
@@ -144,8 +199,14 @@ public actor PushEventDelivery {
     }
 }
 
-/// HTTP handler for RFC 8935 SET delivery requests
-final class SSFWebhookHandler: ChannelInboundHandler {
+/// HTTP handler for RFC 8935 SET delivery requests.
+///
+/// `@unchecked Sendable` is sound here, unlike a general escape hatch: NIO
+/// guarantees every handler callback runs on the channel's own event loop, so
+/// `state` is confined to a single thread by construction. Nothing outside
+/// those callbacks touches it — the async SET processing deliberately captures
+/// the `Channel` instead of the handler.
+final class SSFWebhookHandler: ChannelInboundHandler, @unchecked Sendable {
     typealias InboundIn = HTTPServerRequestPart
     typealias OutboundOut = HTTPServerResponsePart
 
@@ -159,6 +220,7 @@ final class SSFWebhookHandler: ChannelInboundHandler {
     private let receiver: SSFReceiver
     private let configuration: PushDeliveryConfiguration
     private let eventHandler: SSFEventHandler
+    private let limiter: InFlightLimiter
     private let logger = Logger(label: "SwiftSSF.WebhookHandler")
 
     private var state: State = .idle
@@ -166,11 +228,13 @@ final class SSFWebhookHandler: ChannelInboundHandler {
     init(
         receiver: SSFReceiver,
         configuration: PushDeliveryConfiguration,
-        eventHandler: SSFEventHandler
+        eventHandler: SSFEventHandler,
+        limiter: InFlightLimiter
     ) {
         self.receiver = receiver
         self.configuration = configuration
         self.eventHandler = eventHandler
+        self.limiter = limiter
     }
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
@@ -201,9 +265,12 @@ final class SSFWebhookHandler: ChannelInboundHandler {
             return
         }
 
-        // Authenticate the transmitter if configured
+        // Authenticate the transmitter if configured. The comparison is
+        // constant-time so the expected header can't be recovered byte by byte
+        // from response timing.
         if let expectedAuth = configuration.expectedAuthHeader {
-            guard head.headers.first(name: "Authorization") == expectedAuth else {
+            let presented = head.headers.first(name: "Authorization") ?? ""
+            guard constantTimeEquals(presented, expectedAuth) else {
                 reject(context: context, status: .unauthorized, err: "authentication_failed",
                        description: "Missing or invalid Authorization header")
                 return
@@ -216,6 +283,15 @@ final class SSFWebhookHandler: ChannelInboundHandler {
         guard contentType.hasPrefix("application/secevent+jwt") else {
             reject(context: context, status: .badRequest, err: "invalid_request",
                    description: "Content-Type must be application/secevent+jwt")
+            return
+        }
+
+        // Reject an oversized body from its declared length rather than
+        // buffering up to the limit first.
+        if let declared = head.headers.first(name: "Content-Length").flatMap(Int.init),
+           declared > configuration.maxBodySize {
+            reject(context: context, status: .payloadTooLarge, err: "invalid_request",
+                   description: "Request body too large")
             return
         }
 
@@ -247,15 +323,28 @@ final class SSFWebhookHandler: ChannelInboundHandler {
 
         let token = String(buffer: body).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !token.isEmpty else {
-            sendResponse(context: context, status: .badRequest,
-                         error: SETErrorStatus(err: "invalid_request", description: "Empty request body"))
+            reject(context: context, status: .badRequest, err: "invalid_request", description: "Empty request body")
+            return
+        }
+
+        // Refuse rather than queue when saturated: a 503 tells the transmitter
+        // to retry, whereas an unbounded task queue would just grow.
+        guard limiter.acquire() else {
+            logger.warning("Refusing SET delivery: already at maxConcurrentRequests")
+            Self.sendResponse(on: context.channel, status: .serviceUnavailable, error: nil, retryAfterSeconds: 5)
             return
         }
 
         let receiver = self.receiver
         let eventHandler = self.eventHandler
-        let eventLoop = context.eventLoop
-        let promise = eventLoop.makePromise(of: SETErrorStatus?.self)
+        let limiter = self.limiter
+        // Capture the channel, never the context: a ChannelHandlerContext is
+        // only valid while the handler is in the pipeline, and this work
+        // outlives that if the peer disconnects mid-verification. A Channel
+        // stays safe to use (writes to a closed channel simply fail).
+        let channel = context.channel
+
+        let promise = context.eventLoop.makePromise(of: SETErrorStatus?.self)
 
         promise.completeWithTask {
             do {
@@ -266,15 +355,15 @@ final class SSFWebhookHandler: ChannelInboundHandler {
             }
         }
 
-        promise.futureResult.whenComplete { [weak self] result in
-            guard let self = self else { return }
+        promise.futureResult.whenComplete { result in
+            limiter.release()
             switch result {
             case .success(nil):
-                self.sendResponse(context: context, status: .accepted, error: nil)
+                Self.sendResponse(on: channel, status: .accepted, error: nil)
             case .success(let error):
-                self.sendResponse(context: context, status: .badRequest, error: error)
+                Self.sendResponse(on: channel, status: .badRequest, error: error)
             case .failure:
-                self.sendResponse(context: context, status: .badRequest,
+                Self.sendResponse(on: channel, status: .badRequest,
                                   error: SETErrorStatus(err: "invalid_request", description: "Failed to process SET"))
             }
         }
@@ -287,41 +376,45 @@ final class SSFWebhookHandler: ChannelInboundHandler {
         description: String
     ) {
         state = .done
-        sendResponse(context: context, status: status, error: SETErrorStatus(err: err, description: description))
+        Self.sendResponse(on: context.channel, status: status,
+                          error: SETErrorStatus(err: err, description: description))
     }
 
-    /// Send a 202 (error == nil) or an RFC 8935 JSON error response
-    private func sendResponse(
-        context: ChannelHandlerContext,
+    /// Send a 202 (error == nil) or an RFC 8935 JSON error response.
+    ///
+    /// Writing through the `Channel` rather than a captured context means this
+    /// is safe from any thread and after the handler has been removed; NIO
+    /// hops to the channel's event loop internally.
+    private static func sendResponse(
+        on channel: Channel,
         status: HTTPResponseStatus,
-        error: SETErrorStatus?
+        error: SETErrorStatus?,
+        retryAfterSeconds: Int? = nil
     ) {
-        guard context.eventLoop.inEventLoop else {
-            context.eventLoop.execute { self.sendResponse(context: context, status: status, error: error) }
-            return
-        }
-
         var headers = HTTPHeaders()
         headers.add(name: "Connection", value: "close")
+        if let retryAfterSeconds {
+            headers.add(name: "Retry-After", value: String(retryAfterSeconds))
+        }
 
         var body: ByteBuffer?
-        if let error = error, let encoded = try? JSONEncoder().encode(error) {
+        if let error, let encoded = try? JSONCoders.encoder.encode(error) {
             headers.add(name: "Content-Type", value: "application/json")
             headers.add(name: "Content-Length", value: String(encoded.count))
-            body = context.channel.allocator.buffer(bytes: encoded)
+            body = channel.allocator.buffer(bytes: encoded)
         } else {
             headers.add(name: "Content-Length", value: "0")
         }
 
         let responseHead = HTTPResponseHead(version: .http1_1, status: status, headers: headers)
-        context.write(wrapOutboundOut(.head(responseHead)), promise: nil)
+        channel.write(HTTPServerResponsePart.head(responseHead), promise: nil)
 
-        if let body = body {
-            context.write(wrapOutboundOut(.body(.byteBuffer(body))), promise: nil)
+        if let body {
+            channel.write(HTTPServerResponsePart.body(.byteBuffer(body)), promise: nil)
         }
 
-        context.writeAndFlush(wrapOutboundOut(.end(nil))).whenComplete { _ in
-            context.close(promise: nil)
+        channel.writeAndFlush(HTTPServerResponsePart.end(nil)).whenComplete { _ in
+            channel.close(promise: nil)
         }
     }
 
@@ -372,6 +465,7 @@ public actor MultiStreamPushServer {
     }
 
     deinit {
+        // Backstop only; prefer `shutdown()`.
         ownedEventLoopGroup?.shutdownGracefully { _ in }
     }
 
@@ -423,6 +517,15 @@ public actor MultiStreamPushServer {
         }
 
         pushServers.removeAll()
+    }
+
+    /// Stop every server and release the event loop group this instance
+    /// created. An injected group belongs to the caller and is left running.
+    public func shutdown() async throws {
+        try? await stopAll()
+        if let group = ownedEventLoopGroup {
+            try await group.shutdownGracefully()
+        }
     }
 
     /// Get status of all push servers

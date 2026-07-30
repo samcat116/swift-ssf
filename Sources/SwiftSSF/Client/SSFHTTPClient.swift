@@ -21,8 +21,14 @@ public actor SSFHTTPClient {
     /// Whether this instance created (and therefore owns) its HTTPClient
     private let ownsHTTPClient: Bool
 
-    /// Default request timeout for the management API and immediate polls
-    public static let defaultTimeout: TimeAmount = .seconds(30)
+    /// Default request timeout for the management API and immediate polls.
+    ///
+    /// The public surface speaks `Duration`; NIO's `TimeAmount` is an
+    /// implementation detail converted at the AsyncHTTPClient boundary.
+    public static let defaultTimeout: Duration = .seconds(30)
+
+    /// Ceiling on how much of any response body is buffered
+    public static let maximumResponseBytes = 1024 * 1024
 
     public init(baseURL: URL, tokenProvider: SSFTokenProvider? = nil, httpClient: HTTPClient? = nil) {
         self.issuerURL = baseURL
@@ -79,7 +85,7 @@ public actor SSFHTTPClient {
         url: URL,
         body: T,
         responseType: U.Type,
-        timeout: TimeAmount = SSFHTTPClient.defaultTimeout
+        timeout: Duration = SSFHTTPClient.defaultTimeout
     ) async throws -> U {
         var request = HTTPClientRequest(url: url.absoluteString)
         request.method = method
@@ -98,8 +104,11 @@ public actor SSFHTTPClient {
         request.method = .DELETE
         try await addAuthenticationHeaders(&request)
 
-        let response = try await httpClient.execute(request, timeout: .seconds(30))
+        let response = try await httpClient.execute(request, timeout: Self.defaultTimeout.timeAmount)
         try await handleErrorResponse(response)
+        // A response body must be consumed even when it is ignored, or the
+        // connection can't be returned to the pool.
+        await drain(response)
     }
 
     // MARK: - Stream Management API (SSF 1.0 §8.1.1)
@@ -185,7 +194,7 @@ public actor SSFHTTPClient {
     public func pollEvents(
         endpoint: URL,
         _ request: PollRequest,
-        timeout: TimeAmount = SSFHTTPClient.defaultTimeout
+        timeout: Duration = SSFHTTPClient.defaultTimeout
     ) async throws -> PollResponse {
         return try await send(.POST, url: endpoint, body: request, responseType: PollResponse.self, timeout: timeout)
     }
@@ -247,19 +256,22 @@ public actor SSFHTTPClient {
     private func performRequest<T: Codable>(
         _ request: HTTPClientRequest,
         responseType: T.Type,
-        timeout: TimeAmount = SSFHTTPClient.defaultTimeout
+        timeout: Duration = SSFHTTPClient.defaultTimeout
     ) async throws -> T {
         logger.debug("Performing \(request.method) request to \(request.url)")
 
         do {
-            let response = try await httpClient.execute(request, timeout: timeout)
+            let response = try await httpClient.execute(request, timeout: timeout.timeAmount)
             try await handleErrorResponse(response)
 
             if T.self == EmptyResponse.self {
+                // Still consume the body; an unread body keeps the connection
+                // out of the pool even when the caller wants nothing from it.
+                await drain(response)
                 return EmptyResponse() as! T
             }
 
-            let body = try await response.body.collect(upTo: 1024 * 1024) // 1MB limit
+            let body = try await response.body.collect(upTo: Self.maximumResponseBytes)
             let data = Data(buffer: body)
 
             return try jsonDecoder.decode(T.self, from: data)
@@ -275,6 +287,11 @@ public actor SSFHTTPClient {
         } catch {
             throw SSFError.networkError(error)
         }
+    }
+
+    /// Consume and discard a response body.
+    private func drain(_ response: HTTPClientResponse) async {
+        _ = try? await response.body.collect(upTo: Self.maximumResponseBytes)
     }
 
     private func handleErrorResponse(_ response: HTTPClientResponse) async throws {

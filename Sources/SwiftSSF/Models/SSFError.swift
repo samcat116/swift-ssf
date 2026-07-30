@@ -16,7 +16,14 @@ public enum SSFError: Error, LocalizedError, Sendable {
 
     /// JWT has expired
     case tokenExpired
-    
+
+    /// The SET's `iat` is older than the configured maximum accepted age
+    case tokenTooOld(age: Duration, maxAge: Duration)
+
+    /// A SET with this `jti` was already processed (replay)
+    case duplicateToken(jti: String)
+
+
     /// Invalid issuer
     case invalidIssuer(expected: String, actual: String)
     
@@ -88,6 +95,10 @@ public enum SSFError: Error, LocalizedError, Sendable {
             return "Verification key unavailable: \(message)"
         case .tokenExpired:
             return "JWT token has expired"
+        case .tokenTooOld(let age, let maxAge):
+            return "SET is \(Int(age.totalSeconds))s old, which exceeds the maximum accepted age of \(Int(maxAge.totalSeconds))s"
+        case .duplicateToken(let jti):
+            return "SET with jti \"\(jti)\" has already been processed"
         case .invalidIssuer(let expected, let actual):
             return "Invalid issuer. Expected: \(expected), Actual: \(actual)"
         case .invalidAudience(let expected, let actual):
@@ -175,9 +186,9 @@ public struct SSFHTTPError: Codable, Sendable {
     public let error_description: String?
     
     /// Additional error details
-    public let details: [String: AnyCodable]?
-    
-    public init(error: String, error_description: String? = nil, details: [String: AnyCodable]? = nil) {
+    public let details: [String: JSONValue]?
+
+    public init(error: String, error_description: String? = nil, details: [String: JSONValue]? = nil) {
         self.error = error
         self.error_description = error_description
         self.details = details

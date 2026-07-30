@@ -117,8 +117,8 @@ See [Sources/ExampleReceiver](./Sources/ExampleReceiver/main.swift) for a comple
 
 ## Requirements
 
-- Swift 5.9+
-- macOS 10.15+ / iOS 13+ / Linux
+- Swift 6.2+ toolchain; the library builds in Swift 6 language mode
+- macOS 26+ / iOS 26+ / watchOS 26+ / tvOS 26+ / visionOS 26+ / Linux
 
 ## Installation
 

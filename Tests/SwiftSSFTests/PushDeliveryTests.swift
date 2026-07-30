@@ -1,39 +1,46 @@
-import XCTest
+import Testing
 @testable import SwiftSSF
 import Foundation
-import Crypto
+@preconcurrency import Crypto
 import AsyncHTTPClient
 import NIO
 import NIOHTTP1
+import Synchronization
 
-/// Records which events/errors reached the handler
-final class RecordingEventHandler: SSFEventHandler, @unchecked Sendable {
-    private let lock = NSLock()
-    private var _events: [SecurityEventToken] = []
-    private var _errors: [SSFError] = []
-
-    var events: [SecurityEventToken] {
-        lock.lock(); defer { lock.unlock() }
-        return _events
+/// Records which events/errors reached the handler.
+///
+/// Scoped locking via the standard library's `Mutex` rather than bare
+/// `NSLock`: holding a lock across an `await` is unsound, so Swift 6 makes
+/// `lock()`/`unlock()` unavailable in async contexts. This also lets the type
+/// be properly `Sendable` instead of `@unchecked`.
+final class RecordingEventHandler: SSFEventHandler {
+    private struct State {
+        var events: [SecurityEventToken] = []
+        var errors: [SSFError] = []
+        /// Tokens reported alongside errors, to verify that a handler failure
+        /// tells the handler which SET failed.
+        var errorTokens: [SecurityEventToken?] = []
     }
 
-    var errors: [SSFError] {
-        lock.lock(); defer { lock.unlock() }
-        return _errors
-    }
+    private let state = Mutex(State())
+
+    var events: [SecurityEventToken] { state.withLock { $0.events } }
+    var errors: [SSFError] { state.withLock { $0.errors } }
+    var errorTokens: [SecurityEventToken?] { state.withLock { $0.errorTokens } }
 
     func handleEvent(_ token: SecurityEventToken) async throws {
-        lock.lock(); defer { lock.unlock() }
-        _events.append(token)
+        state.withLock { $0.events.append(token) }
     }
 
     func handleError(_ error: SSFError, token: SecurityEventToken?) async {
-        lock.lock(); defer { lock.unlock() }
-        _errors.append(error)
+        state.withLock {
+            $0.errors.append(error)
+            $0.errorTokens.append(token)
+        }
     }
 }
 
-final class PushDeliveryTests: XCTestCase {
+@Suite struct PushDeliveryTests {
     private let transmitterURL = URL(string: "https://transmitter.example.com")!
 
     /// Start a push server on an ephemeral port; caller must stop it.
@@ -64,7 +71,7 @@ final class PushDeliveryTests: XCTestCase {
 
     private func makeValidSET() async throws -> String {
         let processor = JWTProcessor()
-        let token = try await processor.createSecurityEventToken(
+        let token = try processor.createSecurityEventToken(
             issuer: transmitterURL,
             audience: ["receiver"],
             events: ["https://schemas.openid.net/secevent/ssf/event-type/verification": [:]],
@@ -113,36 +120,36 @@ final class PushDeliveryTests: XCTestCase {
 
     // MARK: - Tests
 
-    func testValidSETReturns202() async throws {
+    @Test func validSETReturns202() async throws {
         let handler = RecordingEventHandler()
         let (server, port) = try await startServer(handler: handler)
 
         let response = try await post(port: port, body: try await makeValidSET())
 
-        XCTAssertEqual(response.status, 202)
-        XCTAssertTrue(response.body.isEmpty)
-        XCTAssertEqual(handler.events.count, 1)
+        #expect(response.status == 202)
+        #expect(response.body.isEmpty)
+        #expect(handler.events.count == 1)
 
         try await server.stop()
     }
 
-    func testInvalidSETReturns400WithErrorBody() async throws {
+    @Test func invalidSETReturns400WithErrorBody() async throws {
         let handler = RecordingEventHandler()
         let (server, port) = try await startServer(handler: handler)
 
         let response = try await post(port: port, body: "not-a-jwt")
 
-        XCTAssertEqual(response.status, 400)
-        XCTAssertEqual(response.contentType, "application/json")
+        #expect(response.status == 400)
+        #expect(response.contentType == "application/json")
 
         let error = try JSONDecoder().decode(SETErrorStatus.self, from: Data(response.body.utf8))
-        XCTAssertEqual(error.err, "invalid_request")
-        XCTAssertTrue(handler.events.isEmpty)
+        #expect(error.err == "invalid_request")
+        #expect(handler.events.isEmpty)
 
         try await server.stop()
     }
 
-    func testWrongContentTypeRejected() async throws {
+    @Test func wrongContentTypeRejected() async throws {
         let handler = RecordingEventHandler()
         let (server, port) = try await startServer(handler: handler)
         let set = try await makeValidSET()
@@ -155,64 +162,60 @@ final class PushDeliveryTests: XCTestCase {
             body: "{\"SET\": \"\(set)\"}"
         )
 
-        XCTAssertEqual(response.status, 400)
-        XCTAssertTrue(handler.events.isEmpty)
+        #expect(response.status == 400)
+        #expect(handler.events.isEmpty)
 
         try await server.stop()
     }
 
-    func testUnauthorizedRequestIsNotProcessed() async throws {
+    @Test func unauthorizedRequestIsNotProcessed() async throws {
         let handler = RecordingEventHandler()
         let (server, port) = try await startServer(handler: handler, expectedAuthHeader: "Bearer secret")
         let set = try await makeValidSET()
 
         let response = try await post(port: port, authorization: "Bearer wrong", body: set)
 
-        XCTAssertEqual(response.status, 401)
+        #expect(response.status == 401)
         let error = try JSONDecoder().decode(SETErrorStatus.self, from: Data(response.body.utf8))
-        XCTAssertEqual(error.err, "authentication_failed")
+        #expect(error.err == "authentication_failed")
 
         // Regression: the old handler kept processing the SET after sending 401
-        XCTAssertTrue(handler.events.isEmpty)
-        XCTAssertTrue(handler.errors.isEmpty)
+        #expect(handler.events.isEmpty)
+        #expect(handler.errors.isEmpty)
 
         try await server.stop()
     }
 
-    func testAuthorizedRequestIsProcessed() async throws {
+    @Test func authorizedRequestIsProcessed() async throws {
         let handler = RecordingEventHandler()
         let (server, port) = try await startServer(handler: handler, expectedAuthHeader: "Bearer secret")
         let set = try await makeValidSET()
 
         let response = try await post(port: port, authorization: "Bearer secret", body: set)
 
-        XCTAssertEqual(response.status, 202)
-        XCTAssertEqual(handler.events.count, 1)
+        #expect(response.status == 202)
+        #expect(handler.events.count == 1)
 
         try await server.stop()
     }
 
-    func testWrongPathRejected() async throws {
+    @Test func wrongPathRejected() async throws {
         let handler = RecordingEventHandler()
         let (server, port) = try await startServer(handler: handler)
 
         let response = try await post(port: port, path: "/other", body: try await makeValidSET())
 
-        XCTAssertEqual(response.status, 404)
-        XCTAssertTrue(handler.events.isEmpty)
+        #expect(response.status == 404)
+        #expect(handler.events.isEmpty)
 
         try await server.stop()
     }
 
-    func testErrorCodeMapping() {
-        XCTAssertEqual(SETErrorStatus(reporting: SSFError.signatureVerificationFailed).err, "invalid_key")
-        XCTAssertEqual(SETErrorStatus(reporting: SSFError.verificationKeyUnavailable("x")).err, "invalid_key")
-        XCTAssertEqual(
-            SETErrorStatus(reporting: SSFError.invalidIssuer(expected: "a", actual: "b")).err,
-            "invalid_issuer")
-        XCTAssertEqual(
-            SETErrorStatus(reporting: SSFError.invalidAudience(expected: ["a"], actual: nil)).err,
-            "invalid_audience")
-        XCTAssertEqual(SETErrorStatus(reporting: SSFError.invalidJWT("x")).err, "invalid_request")
+    @Test func errorCodeMapping() {
+        #expect(SETErrorStatus(reporting: SSFError.signatureVerificationFailed).err == "invalid_key")
+        #expect(SETErrorStatus(reporting: SSFError.verificationKeyUnavailable("x")).err == "invalid_key")
+        #expect(SETErrorStatus(reporting: SSFError.invalidIssuer(expected: "a", actual: "b")).err == "invalid_issuer")
+        #expect(SETErrorStatus(reporting: SSFError.invalidAudience(expected: ["a"], actual: nil)).err == "invalid_audience")
+        #expect(SETErrorStatus(reporting: SSFError.invalidJWT("x")).err == "invalid_request")
     }
 }

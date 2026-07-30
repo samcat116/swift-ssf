@@ -13,7 +13,9 @@ concurrency:
 jobs:
   macos:
     name: macOS
-    runs-on: macos-15
+    # The package's deployment target is macOS 26, so the test binary cannot
+    # launch on an older runner regardless of which Xcode is selected.
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
       - name: Swift version
@@ -30,7 +32,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        swift: ["6.1", "6.2", "6.3"]
+        # 6.2 is the floor: swift-tools-version 6.2 is required for the
+        # `.v26` platform constants, and older toolchains can't parse the
+        # manifest at all.
+        swift: ["6.2", "6.3"]
     steps:
       - uses: actions/checkout@v4
       - name: Swift version
@@ -49,11 +54,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Swift version
         run: swift --version
-      # Surfaces remaining data-race warnings to track Swift 6 readiness.
-      # We can't force -swift-version 6 across the whole graph: several
-      # dependencies enable StrictConcurrency as an "upcoming feature" in
-      # their manifests, which errors ("already enabled") under language
-      # mode 6. -strict-concurrency=complete gives the same signal for our
-      # own code without that clash.
+      # The library targets now build in Swift 6 language mode via the
+      # manifest, so this job is a backstop rather than the primary signal.
+      # It stays a flag rather than `-swift-version 6` because that would
+      # apply to the whole dependency graph, where several packages already
+      # enable StrictConcurrency as an upcoming feature and error with
+      # "already enabled" under language mode 6.
       - name: Build with complete strict-concurrency checking
         run: swift build --build-tests -Xswiftc -strict-concurrency=complete
