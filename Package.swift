@@ -1,17 +1,23 @@
 // swift-tools-version: 6.2
 // The swift-tools-version declares the minimum version of Swift required to build this package.
-// 6.2 is required for the `.v26` platform constants.
 
 import PackageDescription
 
 let package = Package(
     name: "SwiftSSF",
+    // Nothing here needs a modern floor: the dependencies are NIO, Crypto,
+    // Logging and AsyncHTTPClient, all of which sit far lower, and the sources
+    // carry no `@available` guards or macOS 26 stdlib API. Keep the floor no
+    // higher than consumers need — a product whose floor exceeds the
+    // consumer's is unlinkable, not merely unavailable, and SwiftPM fails the
+    // build with "requires minimum platform version 26.0 ... but this target
+    // supports 15.0". The other Apple platforms track the same OS generation.
     platforms: [
-        .macOS(.v26),
-        .iOS(.v26),
-        .watchOS(.v26),
-        .tvOS(.v26),
-        .visionOS(.v26)
+        .macOS(.v15),
+        .iOS(.v18),
+        .watchOS(.v11),
+        .tvOS(.v18),
+        .visionOS(.v2)
     ],
     products: [
         .library(
