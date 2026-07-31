@@ -1,0 +1,19 @@
+Package.swift
+  s_7531fb684dded0::t_0ae82f69e4f034 8-14,16-20
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.18",
+  "base_commit_sha": "58ace4ca4e37c7b0c9b567da404cd0df5b1fb7ea",
+  "prompts": {},
+  "sessions": {
+    "s_7531fb684dded0": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b83081fd-b5b3-4ae1-9399-c0841a71d935",
+        "model": "claude-opus-5"
+      },
+      "human_author": "Sam Schmitt <sam@samschmitt.com>"
+    }
+  }
+}
